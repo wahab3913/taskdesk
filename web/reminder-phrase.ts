@@ -180,6 +180,8 @@ export function readReminder(text: string): Reminder | null {
     return { kind: 'wall', day: date.day, time, seconds, milliseconds };
   }
   s = s.toLowerCase().replace(decimalComma, '$1.$2').replace(/[,\s]+/g, ' ').trim().replace(/^(?:at|um|on|am|in(?! the )) /, '');
+  // "end of day" and "end of the day" are written-out "eod".
+  s = s.replace(/(^| )end of (?:the )?day(?= |$)/g, '$1eod');
   if (!s) return null;
   if (/^half (an )?hour$/.test(s)) return relativeReminder({ amount: 30, unit: 'minute' });
   const hm = s.match(hoursAndMinutes);

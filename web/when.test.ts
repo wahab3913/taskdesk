@@ -217,6 +217,14 @@ test('12 after tonight is the midnight that ends it, not noon', () => {
   assert.equal(parseWhen('tonight 12pm', d(2026, 11, 20, 8)), d(2026, 11, 20, 12));
 });
 
+test('"end of day" is the same as "eod"', () => {
+  for (const s of ['end of day', 'End of the day', 'at end of day']) assert.equal(parseWhen(s, NOW), parseWhen('eod', NOW), s);
+  assert.equal(parseWhen('end of day', NOW), d(2026, 11, 20, 18));
+  assert.equal(parseWhen('tomorrow end of day', NOW), d(2026, 11, 21, 18));
+  assert.equal(parseWhen('fri end of the day', d(2026, 11, 18, 9)), d(2026, 11, 20, 18));
+  assert.equal(parseWhen('end of week', NOW), null);
+});
+
 test('a yearless February 29 reminder uses the next leap day', () => {
   assert.equal(parseWhen('Feb 29', d(2027, 3, 1)), d(2028, 2, 29));
   assert.equal(parseWhen('29.2. 10:30', d(2028, 2, 29, 10)), d(2028, 2, 29, 10, 30));
