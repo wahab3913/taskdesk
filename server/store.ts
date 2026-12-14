@@ -46,8 +46,8 @@ export type Task = {
   prompt: string;
   /** One sentence on what the task is, for the details panel. */
   brief?: string;
-  /** Pages the agent opened in the preview next to the chat (`ui` open_artifact), newest first, at most 8: the
-   *  Artifacts tab at the top of the details panel opens them again (web/Artifacts.tsx). */
+  /** Pages the agent opened in the preview next to the chat (`ui` open_artifact), newest first, at most 30 (`MAX_PREVIEWS`; the lists show 8 and
+   *  "Show more"): the Artifacts tab at the top of the details panel opens them again (web/Artifacts.tsx). */
   previews?: TaskPreview[];
   cwd: string;
   model: string;
@@ -124,7 +124,7 @@ export type Task = {
   viewAt?: number;
   /** When the task was last archived (the Archived list sorts by it); absent while it is not archived. */
   archivedAt?: number;
-  queue: { text: string; mode: 'wait' | 'continue' }[];
+  queue: { text: string; mode: 'wait' | 'continue'; /** the chat events of a message kept over a restart that lets the session run on (detach) */ evIds?: string[] }[];
   /** Server: the session went on in its unit's relay while the service restarted (`detach` in runner.ts); the next
    *  start attaches again from `offset` (recover). `pending`: Claude Code's requests no service answered yet; `run`:
    *  the turn's state (runner.ts RunSnap); `init`: Claude Code's answer to the SDK's first `initialize` (relaychild.ts).
@@ -147,6 +147,8 @@ export type Task = {
   limitResetsAt?: number | null;
   /** The Claude model this task ran on before it moved to another provider because of a usage limit: it goes back to
    * it as soon as a Claude account has room again (returnFromLimit in runner.ts). A model the person picks later clears it. */
+  /** Per-task cool-down after a provider failed to run a turn. */
+  providerRetryAt?: Record<string, number> | null;
   limitFrom?: { provider: string; model: string; until?: number } | null;
   /** Automatic model routing (modelroute.ts): on while set. A model the person picks by hand clears it. */
   route?: Route | null;
@@ -227,7 +229,7 @@ export type Task = {
 };
 
 /** What an activity row says happened (its icon). */
-export type Act = 'split' | 'kept' | 'merge' | 'closed' | 'account' | 'provider' | 'place' | 'schedule' | 'unschedule' | 'remind' | 'unremind' | 'reminded' | 'archive' | 'unarchive' | 'reply' | 'stop' | 'resume' | 'rename' | 'access' | 'report' | 'priority' | 'page' | 'widget' | 'import';
+export type Act = 'split' | 'kept' | 'merge' | 'closed' | 'account' | 'provider' | 'place' | 'schedule' | 'unschedule' | 'remind' | 'unremind' | 'reminded' | 'archive' | 'unarchive' | 'reply' | 'stop' | 'resume' | 'rename' | 'access' | 'report' | 'priority' | 'page' | 'widget' | 'import' | 'clipboard';
 
 export type CreatedBy = { kind: 'person'; person: string } | { kind: 'agent'; taskId: string } | { kind: 'workflow'; taskId: string };
 
@@ -266,7 +268,7 @@ export type WorkflowJob = { id: string; /** After a merge the job keeps its orig
  *  so that message is the same every run and the prompt cache holds its whole start; the agent reads it with the
  *  `run_input` tool exactly once (`inputRead`); a repeat gets pointed to the tool for its actual next step.
  *  `connectors`: the job's (WorkflowJob.connectors). */
-export type FreshRun = { jobId: string; sessionId: string | null; lastUuid: string | null; model?: string; startedAt: number; input?: string; inputRead?: boolean; connectors?: string[] };
+export type FreshRun = { jobId: string; sessionId: string | null; lastUuid: string | null; sessionProvider?: string | null; model?: string; startedAt: number; input?: string; inputRead?: boolean; connectors?: string[] };
 export type Workflow = { jobs: WorkflowJob[] };
 
 export type Link = { label: string; url: string };
@@ -571,8 +573,12 @@ export const listTasks = () => tasks;
  *  conversation sessions (inbox.ts), which show in the Inbox page. Agents still see all. */
 export const isHiddenTask = (t: Pick<Task, 'channel' | 'listed'> | undefined) => t?.channel === 'whatsapp' || (t?.channel === 'inbox' && !t.listed);
 export const shownTasks = () => tasks.filter((t) => !isHiddenTask(t));
-/** The tasks a person's app gets: all but someone else's WhatsApp chat (its owner opens it from Bots). */
-export const tasksFor = (person: string | null) => tasks.filter((t) => !isHiddenTask(t) || person === null || t.owner === person);
+/** A task only its owner sees, in lists and live updates too: the WhatsApp chat, and any channel task with an owner
+ *  (an Inbox conversation, listed or not), as authz.ts `can` says for reading it. */
+export const ownerOnlyTask = (t: Pick<Task, 'channel' | 'listed' | 'owner'> | undefined) => isHiddenTask(t) || (!!t?.channel && !!t.owner);
+/** The tasks a person's app gets: all but someone else's WhatsApp chat (its owner opens it from Bots) and Inbox
+ *  conversations. */
+export const tasksFor = (person: string | null) => tasks.filter((t) => !ownerOnlyTask(t) || person === null || t.owner === person);
 export const getTask = (id: string): Task | undefined => byId.get(id);
 
 /** A task id as the service makes them: 8 hex digits. */
@@ -653,7 +659,7 @@ function rememberOwnSession(id: string) {
   ownSessions = [...ownSessions!, id].slice(-20_000);
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(OWN_SESSIONS, JSON.stringify(ownSessions));
+    writeAtomic(OWN_SESSIONS, JSON.stringify(ownSessions));
   } catch {}
 }
 
@@ -767,6 +773,8 @@ export function copyEvents(fromTask: string, toTask: string, beforeId: string) {
     lines += `${JSON.stringify(copy)}\n`;
   }
   if (lines) appendEventLine(toTask, lines);
+  // A copied done card's to-dos belong to the new task's state too (openTodos), as they do on the task they came from.
+  syncTodos(toTask);
 }
 
 /** The events as stored (patchEvent changes these). */
@@ -818,7 +826,8 @@ function storedEvents(taskId: string): ChatEvent[] {
         if (ev) Object.assign(ev, rec.fields);
         // A field patched to undefined is left out of the JSON line: `unset` names it, so it goes on reading too.
         if (ev && Array.isArray(rec.unset)) for (const k of rec.unset) delete (ev as unknown as Record<string, unknown>)[k];
-      } else {
+      } else if (!seen.has(rec.id)) {
+        // A failed append's retry writes lines that already reached the disk again: the first copy wins.
         list.push(rec);
         seen.set(rec.id, rec);
       }
@@ -1166,9 +1175,12 @@ export function setMailDelivered(taskId: string, eventId: string, delivered: Mai
   patchEvent(taskId, eventId, { delivered });
 }
 
-/** A page the agent showed in the preview: newest first, one entry per address, at most 8. */
+/** How many pages a task keeps. The lists show the newest 8 and "Show more" (web/PreviewList.tsx, the phone apps). */
+export const MAX_PREVIEWS = 30;
+
+/** A page the agent showed in the preview: newest first, one entry per address, at most `MAX_PREVIEWS`. */
 export function addPreview(list: TaskPreview[] | undefined, url: string, label: string, at = Date.now(), file?: string): TaskPreview[] {
   const old = (list ?? []).find((p) => p.url === url);
   const where = file ?? old?.path;
-  return [{ url, label: label || old?.label || '', at, ...(where ? { path: where } : {}) }, ...(list ?? []).filter((p) => p.url !== url)].slice(0, 8);
+  return [{ url, label: label || old?.label || '', at, ...(where ? { path: where } : {}) }, ...(list ?? []).filter((p) => p.url !== url)].slice(0, MAX_PREVIEWS);
 }

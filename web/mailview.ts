@@ -35,8 +35,9 @@ export function parseAddrs(v: string | undefined): Addr[] {
   for (const entry of splitAddressList(String(v ?? ""))) {
     const s = entry.trim();
     if (!s) continue;
-    const m = s.match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
-    if (m) out.push({ name: m[1].trim(), email: m[2].trim() });
+    // A quoted name may hold escaped quotes ("Robert \"Bob\" Smith" <bob@x>); anything else reads as before.
+    const m = s.match(/^\s*(?:"((?:[^"\\]|\\.)*)"|"?([^"<]*?)"?)\s*<([^>]+)>\s*$/);
+    if (m) out.push({ name: (m[1]?.replace(/\\(.)/g, "$1") ?? m[2]).trim(), email: m[3].trim() });
     else out.push({ name: "", email: s.replace(/^"|"$/g, "") });
   }
   return out.filter((a) => a.email || a.name);
@@ -125,6 +126,12 @@ export function trimText(text: string): { body: string; rest: string } {
 
 export type Seg = { text: string; href?: string };
 
+// A web address in plain text. Brackets count after the host and in pairs ("…/wiki/Mercury_(planet)"), so the ")" of
+// "(see https://example.com/x)" and the "(" of "https://example.com(new)" stay text, like the punctuation after it.
+const PAIR = String.raw`\((?:[^\s<>()]|\([^\s<>()]*\))*\)`;
+const URL_END = String.raw`[^\s<>().,;:!?'"’”]`;
+const WEB_URL = String.raw`https?:\/\/(?:[^\s<>()/?#]+[/?#](?:[^\s<>()]|${PAIR})*(?:${URL_END}|${PAIR})|[^\s<>()]+${URL_END})`;
+
 /** Plain text with its links: URLs and addresses become links, and Outlook's `Name<mailto:x>` / `text<https://…>`
  *  becomes the name (from a mention's @, else the last word) as the link, without the raw address. */
 export function linkify(text: string): Seg[] {
@@ -132,7 +139,7 @@ export function linkify(text: string): Seg[] {
   const out: Seg[] = [];
   const plain = (t: string) => {
     if (!t) return;
-    const re = /(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"’”])|([\w.+-]+@[\w-]+(?:\.[\w-]+)+)/g;
+    const re = new RegExp(`(${WEB_URL})|([\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+)`, "g");
     let last = 0;
     for (const m of t.matchAll(re)) {
       const i = m.index ?? 0;

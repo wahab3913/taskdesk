@@ -7,13 +7,14 @@
 import { keyAway } from "./surface.tsx";
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { api, type PwComputer, type PwToSetUp, type PwItem, type PwLevel, type PwPage, type PwPreview, type PwSecrets, type PwSplitSuggestion } from "./api.ts";
+import { fold, hasFolded } from "./find.ts";
 import { SetGroup, SetRow } from "./Settings.tsx";
 import { Select, Notice, Segmented, Badge, Button, Kbd, SkeletonRows } from "./ui.tsx";
 import { Input } from "./components/ui/input.tsx";
 import { Textarea } from "./components/ui/textarea.tsx";
 import { Checkbox } from "./components/ui/checkbox.tsx";
 import { Label } from "./components/ui/label.tsx";
-import { SITE_LOGINS_EVENT } from "./Mac.tsx";
+import { MacLogins, SITE_LOGINS_EVENT } from "./Mac.tsx";
 import { PW_APPS, PwAppLogo, type PwApp } from "./pwapps.tsx";
 import { isTyping, inOverlay } from "./typing.ts";
 import { t, uiLocale, useT, useTN } from "./i18n.ts";
@@ -73,6 +74,8 @@ export function OwnVaults({ flash }: { flash: (text: string) => void }) {
   }, []);
   useEffect(() => {
     const take = () => {
+      // Devices may not be mounted until the passwords request finishes.
+      if (pendingAction === "computer") return;
       if (pendingAction === "new") setCreating(true);
       else if (pendingAction === "import") setImporting(true);
       pendingAction = null;
@@ -149,7 +152,7 @@ type Platform = "mac" | "windows" | "linux";
 function computerSub(tr: Tr, c: PwComputer): string {
   const platform = c.platform ?? "mac";
   const kind = platform === "windows" ? tr("Windows PC") : platform === "linux" ? tr("Linux computer") : tr("Mac");
-  const link = c.linked ? tr("{kind}, linked with your phone", { kind }) : tr("{kind}, on its own (link it on the phone: Settings › Your computer › Pair)", { kind });
+  const link = c.linked ? tr("{kind}, linked with your phone", { kind }) : tr("{kind}, on its own (link it on the phone: Settings › Your computer)", { kind });
   const away = c.online ? [] : [tr("offline now")];
   if (platform === "windows" || platform === "linux") {
     const store = c.store === "dpapi" ? tr("Key kept by Windows' data protection") : c.store === "keyring" ? tr("Key kept in your keyring") : tr("Key in a file only you can read (no keyring found)");
@@ -265,6 +268,8 @@ function Devices({ page, flash, reload }: { page: Extract<PwPage, { available: t
       {!computers.length && !toSetUp.length && (
         <SetRow label={tr("Computers")} sub={page.anyComputer ? tr("Open Taskdesk on your computer, with Taskdesk up to date there, to set it up here") : tr("Connect a computer to Taskdesk first (⇧D), with Taskdesk up to date there")} />
       )}
+      {/* The paired computer as an approver of website logins from a connected password manager (Mac.tsx). */}
+      <MacLogins />
       {error && <Notice tone="danger" inline>{error}</Notice>}
     </SetGroup>
   );
@@ -393,8 +398,8 @@ function VaultView({ vault, all, flash, reload, onGone, phone }: { vault: Vault;
       .then(() => (flash(tr("{name} deleted.", { name: vault.name })), onGone(), reload()))
       .catch((e) => flash((e as Error).message));
   };
-  const needle = q.trim().toLowerCase();
-  const shown = (items ?? []).filter((i) => i.archived === archive && (!needle || `${i.title} ${i.hosts.join(" ")} ${i.user ?? ""} ${i.folder ?? ""}`.toLowerCase().includes(needle)));
+  const needle = fold(q.trim());
+  const shown = (items ?? []).filter((i) => i.archived === archive && (!needle || hasFolded(`${i.title} ${i.hosts.join(" ")} ${i.user ?? ""} ${i.folder ?? ""}`, needle)));
   const archived = (items ?? []).filter((i) => i.archived).length;
   return (
     <div className="pw-vault">
@@ -714,8 +719,8 @@ function ImportFile({ page, onClose, flash, reload }: { page: Extract<PwPage, { 
   })();
   // The app used last time comes first.
   const apps = [...PW_APPS].sort((a, b) => Number(b.id === last) - Number(a.id === last));
-  const needle = q.trim().toLowerCase();
-  const shown = needle ? apps.filter((a) => a.name.toLowerCase().includes(needle) || a.id.includes(needle)) : apps;
+  const needle = fold(q.trim());
+  const shown = needle ? apps.filter((a) => hasFolded(a.name, needle) || a.id.includes(needle)) : apps;
   const choose = (a: PwApp) => {
     setApp(a);
     setQ("");

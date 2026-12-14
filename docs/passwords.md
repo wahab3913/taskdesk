@@ -10,7 +10,7 @@ Code: `server/pwstore.ts` (vaults, sealing, levels, the manager for the website 
 Passwords). Tests: `server/pwstore.test.ts`, `server/pwimport.test.ts`.
 
 Keys for programs and agents (API keys, tokens, OAuth clients, bot tokens) are items of kind `secret` in the same
-vaults, shown on Settings › Keys: [secrets.md](secrets.md). They never reach website AutoFill or the phones' vault
+vaults, shown on Settings › Passwords and keys › Keys: [secrets.md](secrets.md). They never reach website AutoFill or the phones' vault
 lists. Vaults also run on a computer now (the vault tokens in `<data>/secrets`, on a Mac in the Keychain service
 `taskdesk-vault`).
 
@@ -60,9 +60,9 @@ websites only, and their secret fields can be replaced but not read there.
 ## The page
 
 Settings › Passwords and keys (G P) starts with the person's vaults: what they use every day comes first. Below them: "Keys for
-agents and programs" (one row that opens Settings › Keys; the key vaults are not listed here), Your devices, and
+agents and programs" (one row that opens Settings › Passwords and keys › Keys; the key vaults are not listed here), Your devices, and
 "Connected password managers" (1Password, Bitwarden, KeePassXC). A manager is added with Connect there; the setup
-choices show only while connecting, never as boxes before the first vault. Keys and tokens are on Settings › Keys
+choices show only while connecting, never as boxes before the first vault. Keys and tokens are on Settings › Passwords and keys › Keys
 ([secrets.md](secrets.md)).
 
 ## Names
@@ -135,7 +135,7 @@ them from the app and import the file.
 
 ## On the phone
 
-Settings › Protected › Passwords in the phone app (`ios/Taskdesk/PasswordVaults.swift`). The phone listener gives it
+Settings › Passwords and keys in the phone app (`ios/Taskdesk/PasswordVaults.swift`). The phone listener gives it
 `GET /api/vault/passwords` (every vault with its public key, its `keep` box and the items with their sealed fields;
 `phoneVaultsOf` in `pwstore.ts`) and `POST /api/vault/passwords/item|delete|restore|level`, only there, never in the app's
 API. One Face ID opens the phone's keep copy of every vault's key with its Secure Enclave key; the fields open on the
@@ -144,6 +144,22 @@ that key and keeps the old ones in the history), so no secret passes the server 
 A new item's id comes from the phone (it is part of every field's AAD). Up a level works from anywhere; down needs the
 vault's key, so the phone hands the token it opened over for that one change. A new phone key reseals the free vaults'
 keep copies (`resealForPhone`); the other vaults stay readable only on the phone that had them.
+
+A vault's page on the phone (iPhone and Android alike) has what the web's has: Rename and Delete vault (the web's own
+`POST /api/passwords/rename|delete-vault`, which the phone listener allows for the person's own vaults), and the
+vault's Archive (n): archived items with Restore (`/api/vault/passwords/restore`) and Delete for good
+(`/api/vault/passwords/delete` with `archive: false`). Delete vault and Delete for good cannot be undone: each asks
+once more, then for Face ID (Android: fingerprint, face or the screen lock) before it goes.
+
+Items on the phone are the web's too: Add item makes a Login, a Card or a Note; a card's number, name, expiry, security
+code and billing ZIP are one sealed `card` field (the JSON of `cleanCard`, sealed on the phone; `last4` and `exp` go
+along in the clear for the list); a note is its notes; a passkey changes only its title, notes and folder (never its
+key or site). Every item has a folder, shown in the list and found by the search. Move to… is done on the phone: the
+item's vault is open, every field is sealed again to the target vault for a new item id, the new item goes in through
+`/api/vault/passwords/item` and the old one to its vault's archive (as the web's move); into or out of a protected
+vault it asks for Face ID (Android: fingerprint, face or the screen lock) first. Move to a protected vault… is the web's
+guided split: `GET /api/passwords/<slug>/suggestions` (only the suggestions; the phone listener does not allow the
+item list) and `POST /api/passwords/move-many`, offered on a free vault's page and right after an import into one.
 
 AutoFill (`ios/TaskdeskAutoFill`): the app saves the vaults as last seen (sealed fields only) and its Secure Enclave
 key's blob (usable only on that phone, only after Face ID) into a Keychain group it shares with the extension

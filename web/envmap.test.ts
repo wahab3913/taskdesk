@@ -1,89 +1,101 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
-import { buildGraph, fitView, layoutGraph, matchNodes, placeState, routeOf, zoomAt, type MapPlace } from "./envmap.ts";
+import { actionsFor, envDevices, fitView, layoutMap, removeTarget, zoomAt, type EnvDevice, type EnvInput } from "./envmap.ts";
 
-// The rules the phone apps share: web/envmap.cases.json (iOS EnvMapTests, Android EnvMapTest run the same cases).
+// The rules the phone apps share: web/envmap.cases.json (iOS EnvMapTests, Android EnvMapTest run the same cases;
+// scripts/envmap-cases.ts writes it from envmap.ts).
 const C = JSON.parse(fs.readFileSync(new URL("./envmap.cases.json", import.meta.url), "utf8"));
-const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≈ ${b}`);
-type CasePlace = { id: string; name: string; default: boolean; tasks: number; ok: boolean; ssh: string | null; mac: boolean };
-const placesOf = (l: CasePlace[]): MapPlace[] => l.map((p) => ({ id: p.id, name: p.name, default: p.default, tasks: p.tasks, ssh: p.ssh ?? undefined, mac: p.mac || undefined, status: { ok: p.ok } }));
-const graphOf = (g: { places: CasePlace[]; client: { name: string; icon: "phone"; route: string }; hubFallback: string }) => buildGraph(placesOf(g.places), g.client, g.hubFallback);
+type Scenario = { name: string; input: EnvInput; forget: string[]; devices: EnvDevice[]; actions: Record<string, { admin: string[]; member: string[] }>; narrow: unknown; wide: unknown };
+const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} ≈ ${b}`);
+const round = (o: unknown): unknown => JSON.parse(JSON.stringify(o, (_k, v) => (typeof v === "number" ? Math.round(v * 1e6) / 1e6 : v)));
 
-test("how the page reaches the service", () => {
-  for (const r of C.routes) assert.equal(routeOf(r.host), r.route, r.host);
-  assert.equal(routeOf("100.127.255.1"), "tailscale"); // private-scan: allow made-up address at the top of the tailnet range, for the test
-  assert.equal(routeOf("100.200.0.7"), "web"); // private-scan: allow made-up address just outside the tailnet range, for the test
-});
-
-test("a place is in use, on standby or offline", () => {
-  for (const s of C.states) assert.equal(placeState({ id: "x", name: "x", default: false, tasks: s.tasks, status: { ok: s.ok } }), s.state);
-});
-
-for (const g of C.graphs) {
-  test(`graph and layouts: ${g.name}`, () => {
-    const built = graphOf(g);
-    assert.deepEqual(built.nodes.map((n) => ({ id: n.id, kind: n.kind, name: n.name, icon: n.icon, state: n.state, tasks: n.tasks, isDefault: n.isDefault, via: n.via ?? null })), g.nodes);
-    assert.deepEqual(built.edges, g.edges);
-    const col = layoutGraph(built, "col", C.titles);
-    assert.deepEqual(col.boxes, g.col.boxes);
-    assert.equal(col.width, g.col.width);
-    assert.equal(col.height, g.col.height);
-    assert.deepEqual(col.edges.map((e) => ({ from: e.from, to: e.to, d: e.d, mid: e.mid ?? null })), g.col.edges);
-    const row = layoutGraph(built, "row", C.titles);
-    assert.deepEqual(row.boxes, g.row.boxes);
-    assert.equal(row.width, g.row.width);
-    assert.deepEqual(row.titles, g.row.titles);
+for (const s of C.scenarios as Scenario[]) {
+  test(`devices, actions and the map: ${s.name}`, () => {
+    const got = envDevices(s.input);
+    assert.deepEqual(got, s.devices);
+    const canForget = (id: string) => s.forget.includes(id);
+    for (const d of got) {
+      assert.deepEqual(actionsFor(d, { admin: true, canForget }), s.actions[d.id].admin, `${d.id} admin`);
+      assert.deepEqual(actionsFor(d, { admin: false, canForget }), s.actions[d.id].member, `${d.id} member`);
+    }
+    assert.deepEqual(round(layoutMap(got, false)), s.narrow);
+    assert.deepEqual(round(layoutMap(got, true)), s.wide);
   });
 }
 
-test("Auto is no node; the hub shows even without a place", () => {
-  const full = C.graphs.find((g: { name: string }) => g.name === "full");
-  assert.deepEqual(graphOf(full).nodes.map((n) => n.id), ["client", "mac", "gpu", "old", "pc"]);
-  const none = C.graphs.find((g: { name: string }) => g.name === "none");
-  assert.deepEqual(graphOf(none).nodes.map((n) => n.name), ["This device", "This computer"]);
-});
+const full = () => envDevices((C.scenarios as Scenario[])[0].input);
 
-test("row layout: three columns, no overlap, edges from right to left", () => {
-  const full = C.graphs.find((g: { name: string }) => g.name === "full");
-  const l = layoutGraph(graphOf(full), "row", C.titles);
-  const b = l.boxes;
-  assert.ok(b.client.x + b.client.w < b.mac.x);
-  assert.ok(b.mac.x + b.mac.w < b.gpu.x);
-  assert.ok(b.gpu.y + b.gpu.h <= b.old.y && b.old.y + b.old.h <= b.pc.y);
-  assert.equal(l.titles.length, 3);
-  assert.ok(l.edges.every((e) => e.d.startsWith("M") && e.mid));
-});
-
-test("column layout: stacked, the others indented under the hub, fits a phone", () => {
-  const full = C.graphs.find((g: { name: string }) => g.name === "full");
-  const l = layoutGraph(graphOf(full), "col", C.titles);
-  const b = l.boxes;
-  assert.ok(b.client.y + b.client.h < b.mac.y);
-  assert.ok(b.mac.y + b.mac.h < b.gpu.y && b.gpu.x > b.mac.x);
-  assert.ok(l.width < 360);
-});
-
-test("fit: never above 1:1, centred, not below 0.3", () => {
-  for (const f of C.fit) {
-    const got = fitView(f.view, f.content);
-    near(got.s, f.want.s);
-    near(got.x, f.want.x);
-    near(got.y, f.want.y);
+test("one device is this device; this device is never removed; Auto is no machine", () => {
+  for (const s of C.scenarios as Scenario[]) {
+    const got = envDevices(s.input);
+    assert.equal(got.filter((d) => d.me).length, 1, s.name);
+    assert.ok(!got.some((d) => d.place === "auto"), s.name);
+    for (const d of got.filter((x) => x.me)) assert.ok(!actionsFor(d, { admin: true, canForget: () => true }).includes("remove"));
   }
 });
 
-test("zoom keeps the point under the finger in place", () => {
+test("groups in order: servers, computers, phones, SSH; this device first in its group", () => {
+  const kinds = full().map((d) => d.kind);
+  assert.deepEqual(kinds, ["server", "server", "computer", "computer", "phone", "phone", "ssh"]);
+  assert.equal(full().find((d) => d.kind === "computer")?.me, true);
+});
+
+test("phones get only Remove; an SSH machine with running tasks cannot go; a member picks no default", () => {
+  for (const d of full().filter((x) => x.kind === "phone")) assert.deepEqual(actionsFor(d, { admin: true, canForget: () => true }), ["remove"]);
+  const busy = { ...full().find((d) => d.kind === "ssh")!, tasks: 2 };
+  assert.equal(removeTarget(busy, { admin: true, canForget: () => true }), null);
+  assert.ok(!full().some((d) => actionsFor(d, { admin: false, canForget: () => false }).includes("use")));
+});
+
+test("map: the network's devices inside the area, SSH outside with a pill, no card overlaps another", () => {
+  for (const wide of [false, true]) {
+    for (const s of C.scenarios as Scenario[]) {
+      const devs = envDevices(s.input);
+      const l = layoutMap(devs, wide);
+      const pts = Object.entries(l.nodes);
+      for (const [id, p] of pts) {
+        const d = devs.find((x) => x.id === id)!;
+        const inside = p.x - l.cardW / 2 >= l.area.x && p.x + l.cardW / 2 <= l.area.x + l.area.w && p.y - l.cardH / 2 >= l.area.y && p.y + l.cardH / 2 <= l.area.y + l.area.h;
+        assert.equal(inside, d.where === "net", `${s.name} ${wide} ${id}`);
+      }
+      for (let i = 0; i < pts.length; i++)
+        for (let j = i + 1; j < pts.length; j++) {
+          const [a, b] = [pts[i][1], pts[j][1]];
+          assert.ok(Math.abs(a.x - b.x) >= l.cardW + 8 || Math.abs(a.y - b.y) >= l.cardH + 8, `${s.name} ${wide}: ${pts[i][0]} and ${pts[j][0]} overlap`);
+        }
+      const sshCount = devs.filter((d) => d.where === "ssh").length;
+      assert.equal(l.pills.length, wide ? sshCount : Math.min(1, sshCount), s.name);
+      assert.ok(!devs.some((d) => d.where === "list" && l.nodes[d.id]));
+    }
+  }
+});
+
+test("wide map: a shorter column stays centered on either side", () => {
+  const devices = full().filter((d) => d.where === "net");
+  const me = devices.find((d) => d.me)!;
+  const [server, computer, phone, ...rest] = devices.filter((d) => !d.me);
+
+  for (const peers of [[server, computer, phone], [server, computer, phone, ...rest, { ...phone, id: "another-phone" }]]) {
+    const { nodes } = layoutMap([me, ...peers], true);
+    const center = nodes[me.id];
+    const otherCards = peers.map((d) => nodes[d.id]);
+    for (const column of [otherCards.filter((p) => p.x < center.x), otherCards.filter((p) => p.x > center.x)]) {
+      assert.equal((column[0].y + column.at(-1)!.y) / 2, center.y);
+    }
+  }
+});
+
+test("fit: never above 1:1 in the page, the whole map full size, centred", () => {
+  for (const f of C.fit) {
+    const got = fitView(f.view, f.world, f.full);
+    for (const k of ["s", "x", "y", "h"] as const) near(got[k], f.want[k]);
+  }
+});
+
+test("zoom keeps the point under the pointer in place, between 0.35 and 3", () => {
   for (const z of C.zoom) {
     const got = zoomAt(z.v, z.factor, z.at);
-    near(got.s, z.want.s);
-    near(got.x, z.want.x);
-    near(got.y, z.want.y);
+    for (const k of ["s", "x", "y"] as const) near(got[k], z.want[k]);
   }
-});
-
-test("search: words in the name, the connection or the SSH address", () => {
-  const full = C.graphs.find((g: { name: string }) => g.name === "full");
-  const g = graphOf(full);
-  for (const s of C.search) assert.deepEqual([...matchNodes(g.nodes, s.q)].sort(), [...s.want].sort(), s.q);
 });

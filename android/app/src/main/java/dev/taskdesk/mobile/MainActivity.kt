@@ -59,6 +59,7 @@ import dev.taskdesk.mobile.ui.SettingsScreen
 import dev.taskdesk.mobile.ui.TodoActions
 import dev.taskdesk.mobile.ui.TodosScreen
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import dev.taskdesk.mobile.push.Push
 import dev.taskdesk.mobile.ui.CardActions
 import dev.taskdesk.mobile.ui.ChatScreen
@@ -79,6 +80,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_TASK = "taskId"
         const val EXTRA_OPEN = "open"
         const val EXTRA_GRANT = "grant"
+        const val EXTRA_CLIP = "clip"
         /** The saved server a notification came from (docs/multi-server-push.md): the app switches to it first. */
         const val EXTRA_SID = "sid"
         /** A notification button of a server the app must switch to first (NotificationActions' action name). */
@@ -88,7 +90,7 @@ class MainActivity : ComponentActivity() {
     private val store: Store by viewModels()
     /** The shortcuts of a hardware keyboard, handled by the screen while it is shown (Wide.kt `Shortcuts`). */
     private var onShortcut: ((Shortcuts.Key) -> Boolean)? = null
-    /** Settings › Passwords and keys, Connectors, General or Your computer, opened from Settings or a request's notification. */
+    /** Settings › Passwords and keys, Connectors, Environments or Your computer, opened from Settings or a request's notification. */
     private val subpage = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     /** A page to open in the preview from a link of the server or a share link (`openNet`), taken by the UI below. */
     private val netPreview = kotlinx.coroutines.flow.MutableStateFlow<dev.taskdesk.mobile.api.TaskItem.PreviewRef?>(null)
@@ -137,16 +139,35 @@ class MainActivity : ComponentActivity() {
                 val me by store.me.collectAsState()
                 // The person's language from the server: the same setting the web uses.
                 LaunchedEffect(me?.language) { me?.language?.let { I18n.set(this@MainActivity, it); TaskdeskApp.createChannels(this@MainActivity) } }
-                val who by store.who.collectAsState()
+                val whoPick by store.who.collectAsState()
+                // The person's own list settings (PersonalPrefs.kt): Only my tasks keeps the list on Mine.
+                val personal by store.personal.collectAsState()
+                val who = personal.who(whoPick)
                 val tab by store.tab.collectAsState()
                 val hasBrowser by store.hasBrowser.collectAsState()
                 /** The live view over everything (a card's sign-in page or the chat's globe); "" = what is open. */
                 var liveUrl by rememberSaveable { mutableStateOf<String?>(null) }
+                // A settings change with Undo (SettingsUndo.kt), in the same toast as a decision's.
+                val undoScope = androidx.compose.runtime.rememberCoroutineScope()
+                androidx.compose.runtime.DisposableEffect(Unit) {
+                    val post: (String, suspend () -> Unit) -> Unit = { text, back -> store.toast.value = Store.Toast(text, undo = { undoScope.launch { runCatching { back() } } }) }
+                    SettingsUndo.post = post
+                    onDispose { if (SettingsUndo.post === post) SettingsUndo.post = null }
+                }
+                // Open links in › Server browser (LinkOpening.kt): a tapped link opens in this live view.
+                LaunchedEffect(hasBrowser) { LinkOpening.serverBrowser.value = hasBrowser }
+                androidx.compose.runtime.DisposableEffect(Unit) {
+                    val hook: (String) -> Boolean = { u -> liveUrl = u; true }
+                    LinkOpening.live = hook
+                    onDispose { if (LinkOpening.live === hook) LinkOpening.live = null }
+                }
                 val todos by store.todos.collectAsState()
                 val handingTodo by store.handingTodo.collectAsState()
                 val issues by store.issues.collectAsState()
                 /** The server's welcome tour: asked once per launch and server after the pairing (GET /api/onboarding). */
                 var tour by rememberSaveable { mutableStateOf(false) }
+                // The tour opened again from Settings › App (a finished tour starts over instead of closing).
+                var tourReplay by rememberSaveable { mutableStateOf(false) }
                 var tourChecked by rememberSaveable { mutableStateOf<String?>(null) }
                 LaunchedEffect(pairing) {
                     val pr = pairing
@@ -288,6 +309,7 @@ class MainActivity : ComponentActivity() {
                         onNew = { if (pick != null) store.shareToNew() else { store.loadNewTask(); newTask = true } },
                         workingChip = me?.workingChip == true, offline = offline, bots = bots,
                         viewer = Viewer.of(me), who = who, onWho = store::setWho, people = people,
+                        whoShown = personal.whoShown(Viewer.of(me).shared), smartOrder = personal.smartOrder, botsOn = personal.botsOn(me?.caps?.bots),
                         hidden = hiddenRows, updating = updating, refreshing = refreshing,
                         onRefresh = store::pullRefresh, onRowAction = store::listAction, onPin = store::setPin, onSeen = store::markSeen,
                         archiveMore = archiveMore, onArchiveMore = store::loadArchive,
@@ -303,7 +325,7 @@ class MainActivity : ComponentActivity() {
                 val taskList: @Composable () -> Unit = { taskListFor(null) }
                 val media = remember(pairing) { MediaLoader(pairing?.let { Api(it) }, cacheDir) }
                 val voiceOn = me?.micShown != false
-                // Every link of a message follows Settings › Tasks and replies › Open links in (LinkOpening), like the iPhone's root openURL.
+                // Every link of a message follows Settings › App › Links › Open links in (LinkOpening), like the iPhone's root openURL.
                 val links = remember { object : androidx.compose.ui.platform.UriHandler { override fun openUri(uri: String) = LinkOpening.open(this@MainActivity, uri) } }
                 CompositionLocalProvider(LocalMedia provides media, androidx.compose.ui.platform.LocalUriHandler provides links) {
                 dev.taskdesk.mobile.ui.WideFrame(
@@ -323,7 +345,7 @@ class MainActivity : ComponentActivity() {
                             val joining by store.joining.collectAsState()
                             val joinError by store.joinError.collectAsState()
                             if (addingServer && pairing != null) {
-                                // Add server (Settings › Updates and system, the list's switcher): the code screen with a way back
+                                // Add server (Settings › Environments, the list's switcher): the code screen with a way back
                                 // (no demo); a pairing adds the server and switches to it.
                                 PairScreen(onPair = { store.pair(it) }, onBack = { store.addingServer.value = false; store.joinError.value = null }, joining = joining, joinError = joinError, adding = true)
                             } else {
@@ -340,7 +362,8 @@ class MainActivity : ComponentActivity() {
                         // The server's welcome tour after the pairing (once per launch while it is not finished).
                         tour && pairing != null && !pairing!!.isDemo -> OnboardingScreen(
                             Api(pairing!!), shared = me?.multiplayer == true, adds = me?.let { it.addsAccounts ?: it.multiplayer } ?: true,
-                            onFinish = { task -> tour = false; if (task != null) { store.setTab(Store.Tab.TASKS); store.refresh(); store.open(task) } },
+                            replay = tourReplay,
+                            onFinish = { task -> tour = false; tourReplay = false; if (task != null) { store.setTab(Store.Tab.TASKS); store.refresh(); store.open(task) } },
                         )
                         preview != null && pairing != null && (split == null || open == null) ->
                             dev.taskdesk.mobile.ui.PreviewScreen(preview!!, pairing!!.takeUnless { it.isDemo }?.let { Api(it) }, pairing!!.isDemo) { preview = null }
@@ -353,6 +376,7 @@ class MainActivity : ComponentActivity() {
                                 onPreview = store::previewBug,
                                 onSend = store::sendBug,
                                 onGithub = store::bugToGithub,
+                                onIssue = store::bugIssue,
                                 repo = bugReports?.repo,
                                 github = bugReports?.github,
                             )
@@ -371,26 +395,28 @@ class MainActivity : ComponentActivity() {
                         usageReport && pairing != null -> {
                             BackHandler { usageReport = false }
                             dev.taskdesk.mobile.ui.UsageReportScreen(
-                                load = { d -> Api(pairing!!).usage(d) },
+                                load = { d, m, waitPlans -> Api(pairing!!).usage(d, m, waitPlans) },
+                                setPlan = { account, plan -> Api(pairing!!).setUsagePlan(account, plan) },
                                 onBack = { usageReport = false },
                                 onOpenTask = { tid -> usageReport = false; store.setTab(Store.Tab.TASKS); store.open(tid) },
+                                onLimits = { usageReport = false; dev.taskdesk.mobile.ui.SettingsNav.page = "accounts" },
                             )
                         }
                         sub != null -> {
                             BackHandler { subpage.value = null }
-                            if (sub == "mac") dev.taskdesk.mobile.ui.ComputerScreen(store.vault) { subpage.value = null }
-                            else if (sub == "devices") dev.taskdesk.mobile.ui.DevicesScreen(Api(pairing!!), me, EnvMap.routeLabel(pairing!!.mesh != null, pairing!!.host)) { subpage.value = null }
-                            else if (sub == "server") dev.taskdesk.mobile.ui.ServerPage(
-                                Api(pairing!!), pairing!!, me, offline, onDisconnect = { if (servers.size <= 1) subpage.value = null; store.unpair() },
+                            if (sub == "mac") dev.taskdesk.mobile.ui.ComputerScreen(store.vault, offline) { subpage.value = null }
+                            // Environments, with the network blocks (the old pages Network and "server", Updates and system, open it too).
+                            else if (sub == "devices" || sub == "network" || sub == "server") dev.taskdesk.mobile.ui.DevicesScreen(
+                                Api(pairing!!), pairing!!, me, windowsOnly = store.vault.computerPlatform == "windows",
+                                offline = offline, onDisconnect = { if (servers.size <= 1) subpage.value = null; store.unpair() },
                                 servers = dev.taskdesk.mobile.ui.ServerChoice.of(servers, serverKey, onSwitch = { store.switchServer(it) }, onAdd = { store.addingServer.value = true }),
                                 onRemove = { store.removeServer(it) },
-                                onTour = { subpage.value = null; tour = true },
                             ) { subpage.value = null }
                             else if (sub == "connectors") dev.taskdesk.mobile.ui.ConnectorsScreen(
                                 Api(pairing!!), loginReturn, offline, onBroken = { store.brokenLogins.value = it }, onOpenTask = { tid -> subpage.value = null; store.openNew(tid) },
                                 vault = if (pairing!!.isDemo) null else store.vault,
                             ) { subpage.value = null }
-                            else dev.taskdesk.mobile.ui.ProtectedScreen(store.vault) { subpage.value = null }
+                            else dev.taskdesk.mobile.ui.ProtectedScreen(store.vault, isServer = macPage?.side == "server" || me?.multiplayer == true, offline = offline) { subpage.value = null }
                         }
                         // "Share to…": what another app shared, for New task or any session I may write into (like
                         // WhatsApp's chat picker): the task list with its views, the Bots and Mine or Everyone.
@@ -405,6 +431,7 @@ class MainActivity : ComponentActivity() {
                             NewTaskScreen(
                                 folders, places, models, providers, favorites, store::toggleFavorite, sending, error, offline, voiceOn, shared,
                                 incognitoOn = me?.incognito == true,
+                                developer = personal.developer,
                                 onBack = close,
                                 onDictate = store::dictate,
                                 onStart = { n -> store.newTask(n.prompt, n.cwd, n.place, n.provider, n.modelId, n.files, n.voice, n.incognito, n.traits, n.projectId) { newTask = false } },
@@ -427,6 +454,8 @@ class MainActivity : ComponentActivity() {
                                     cards = cardActions(id) { u -> liveUrl = u.orEmpty() },
                                     openBrowser = if (hasBrowser) ({ liveUrl = "" }) else null,
                                     openPreview = { pv -> preview = pv },
+                                    // The Previews list's dev servers (not in the demo).
+                                    previewApi = pairing?.takeUnless { it.isDemo }?.let { Api(it) },
                                     // With room beside the chat a page the agent opens shows there at once; else a banner offers it.
                                     previewBeside = split != null,
                                     me = me?.person,
@@ -461,6 +490,7 @@ class MainActivity : ComponentActivity() {
                                         loadPlaces = store::loadPlaces,
                                     ),
                                     places = places,
+                                    developer = personal.developer,
                                     bot = bots.firstOrNull { it.id == id && it.channel == null },
                                     reply = ReplyActions(
                                         send = { text, askId, files, voice, failed -> store.reply(text, askId, files, voice, failed) },
@@ -574,16 +604,18 @@ class MainActivity : ComponentActivity() {
                                             brokenLogins = brokenLogins,
                                             switchAccount = if (accounts.isNotEmpty()) ({ accountSwitch = "settings" }) else null,
                                             computer = if (pairing?.isDemo != true && (macPage?.side == "server" && macPage?.paired != null || vaultPage?.mac != null)) ({ subpage.value = "mac" }) else null,
-                                            // General: in the demo only Leave the demo and Help (ServerPage).
-                                            server = { subpage.value = "server" },
+                                            askUpdate = if (pairing?.isDemo == true) null else ({ b -> Api(pairing!!).askServerUpdate(b) }),
+                                            tour = { tourReplay = true; tour = true },
                                             loadServer = if (pairing?.isDemo == true) null else ({ dev.taskdesk.mobile.ui.loadServer(Api(pairing!!), dev.taskdesk.mobile.ui.appBuild(this@MainActivity), dev.taskdesk.mobile.ui.appVersionName(this@MainActivity)) }),
                                             loadCare = if (pairing?.isDemo == true) null else ({ Api(pairing!!).care() }),
                                             setCare = if (pairing?.isDemo == true) null else ({ body -> Api(pairing!!).setCare(body) }),
                                             openUrl = { url -> LinkOpening.open(this@MainActivity, url) },
                                             saveName = { n -> store.saveName(n) },
                                             namesInAppLanguage = store::setNamesInAppLanguage,
-                                            loadPersonal = { Api(pairing!!).personal() },
-                                            savePersonal = { k, v -> Api(pairing!!).savePersonal(k, v) },
+                                            // What Settings reads or saves applies to the list at once (Store.applyPersonal).
+                                            loadPersonal = { Api(pairing!!).personal().also(store::applyPersonal) },
+                                            savePersonal = { k, v -> Api(pairing!!).savePersonal(k, v).also(store::applyPersonal) },
+                                            developer = personal.developer,
                                             folders = { Api(pairing!!).folders() },
                                             loadPicture = { Api(pairing!!).profilePicture() },
                                             savePicture = { b -> Api(pairing!!).setProfilePicture(b) },
@@ -595,6 +627,9 @@ class MainActivity : ComponentActivity() {
                                                 val raw = api.dictate(wav)
                                                 if (raw.isBlank()) raw else runCatching { api.cleanup(raw) }.getOrNull()?.ifBlank { null } ?: raw
                                             },
+                                            call = if (pairing?.isDemo == true) null else ({ path, method, body -> Api(pairing!!).call(path, method, body, long = path.startsWith("/api/macbrowser") || path == "/api/chromebridge/install").also { if (path == "/api/settings/personal") store.applyPersonalText(it) } }),
+                                            models = if (pairing?.isDemo == true) null else ({ Api(pairing!!).models() }),
+                                            openBrowser = { store.setTab(Store.Tab.BROWSER) },
                                         ),
                                         bugReports = bugReports,
                                         pairing = pairing,
@@ -754,10 +789,17 @@ class MainActivity : ComponentActivity() {
             }
             // A to-do reminder (push.ts `notifyTodo`, `open: todos`): the to-do list (Issues on a server that has them).
             "todos" -> store.openTodos()
+            // An agent's text for the clipboard (push.ts `notifyClipboard`): Copy, or a tap on the notification.
+            "clipboard" -> intent.getStringExtra(EXTRA_CLIP)?.let { store.copyClip(it) }
             // Settings › Connectors (with Connect a service), e.g. for screenshots: `am start … --es open connectors`.
             "connectors" -> { store.setTab(Store.Tab.SETTINGS); subpage.value = "connectors" }
-            // Settings › Environments (the map), for screenshots.
-            "devices" -> { store.setTab(Store.Tab.SETTINGS); subpage.value = "devices" }
+            // Settings › Environments (the map; for screenshots too). The old pages Network, Updates and system and the
+            // phone app's page land here too (their blocks are on Environments now).
+            "devices", "places", "network", "general", "server", "phone" -> { store.setTab(Store.Tab.SETTINGS); subpage.value = "devices" }
+            // Any other page of Settings by its spec id (an old one opens where its rows are now, SettingsTree.moved).
+            else -> intent?.getStringExtra(EXTRA_OPEN)?.takeIf { id -> id == SettingsTree.profile.id || SettingsTree.pages.containsKey(SettingsTree.moved[id] ?: id) }?.let { id ->
+                store.setTab(Store.Tab.SETTINGS); dev.taskdesk.mobile.ui.SettingsNav.page = id
+            }
         }
     }
 

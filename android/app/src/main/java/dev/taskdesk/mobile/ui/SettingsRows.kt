@@ -1,6 +1,14 @@
 package dev.taskdesk.mobile.ui
 
 import android.Manifest
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.style.TextOverflow
+import dev.taskdesk.mobile.FolderSearch
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -61,10 +69,10 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import java.io.ByteArrayOutputStream
 
-// The rows of Settings › Profile, Tasks and replies and Dictation that read and write the person's own server settings
+// The rows of Settings › Profile, Sessions, Voice and AI providers that read and write the person's own server settings
 // (the web's, on every device): GET/POST /api/settings/personal, /api/profile-picture, /api/speech/prefs.
 
-/** The person's own switches of Settings › Tasks and replies: loaded when the page opens, saved one key at a time. */
+/** The person's own switches of Settings › Sessions (and AI providers' Compact long chats at): loaded when the page opens, saved one key at a time. */
 internal class PersonalSettings(
     private val load: (suspend () -> JsonObject)?,
     private val save: (suspend (String, Any?) -> JsonObject)?,
@@ -79,12 +87,16 @@ internal class PersonalSettings(
     suspend fun read() { values = runCatching { load?.invoke() }.getOrNull() }
 
     /** At once on screen, then on the server; back as it was (with the server's words) when it did not work. */
-    suspend fun put(key: String, value: Any?) {
+    /** `undo`: the switch's name when the toast offers Undo (as the web's, App.tsx `record`), null for none. */
+    suspend fun put(key: String, value: Any?, undo: String? = null) {
         val was = values ?: return
         val shown = when (value) { is Boolean -> JsonPrimitive(value); is String -> JsonPrimitive(value); else -> JsonPrimitive(null as String?) }
         values = JsonObject(was + (key to shown))
         runCatching { save?.invoke(key, value) }
-            .onSuccess { values = it ?: values; note = null }
+            .onSuccess {
+                values = it ?: values; note = null
+                if (undo != null && value is Boolean) dev.taskdesk.mobile.SettingsUndo.record(tr(if (value) "{name} on" else "{name} off", "name" to tr(undo))) { put(key, !value) }
+            }
             .onFailure { values = was; note = Note(false, it.message ?: tr("Did not work")) }
     }
 }
@@ -98,32 +110,65 @@ internal fun rememberPersonalSettings(actions: SettingsActions): PersonalSetting
 
 /** A switch of the person's own settings; off until they are loaded. */
 @Composable
-internal fun PersonalSwitch(s: PersonalSettings, key: String, default: Boolean, title: String, sub: String?, offline: Boolean) {
+internal fun PersonalSwitch(s: PersonalSettings, key: String, default: Boolean, title: String, sub: String?, offline: Boolean, undo: String? = null) {
     val scope = rememberCoroutineScope()
-    SwitchRow(title, sub, s.bool(key, default), s.ready && !offline) { on -> scope.launch { s.put(key, on) } }
+    SwitchRow(title, sub, s.bool(key, default), s.ready && !offline) { on -> scope.launch { s.put(key, on, undo) } }
 }
 
-/** Default folder: the folder a new task with the Automatic folder starts in when the message names no project. */
+/**
+ * Default folder: the folder a new task with the Automatic folder starts in when the message names no project. The
+ * dialog searches the folders or takes a typed path, like the web's FolderPicker (FolderSearch).
+ */
 @Composable
 internal fun DefaultFolderRow(s: PersonalSettings, folders: (suspend () -> List<Folder>)?, offline: Boolean) {
     val scope = rememberCoroutineScope()
     var open by remember { mutableStateOf(false) }
     var list by remember { mutableStateOf<List<Folder>>(emptyList()) }
+    var q by remember { mutableStateOf("") }
     val current = s.text("defaultFolder")?.takeIf { it.isNotBlank() }
-    Box {
-        SettingsRow(
-            tr(SettingsTree.Behavior.DEFAULT_FOLDER), value = current?.trimEnd('/')?.substringAfterLast('/') ?: tr("No default folder"),
-            enabled = s.ready && !offline, chevron = false,
-        ) {
-            open = true
-            scope.launch { list = runCatching { folders?.invoke() }.getOrNull().orEmpty() }
+    SettingsRow(
+        tr(SettingsTree.Behavior.DEFAULT_FOLDER), value = current?.trimEnd('/')?.substringAfterLast('/') ?: tr("No default folder"),
+        enabled = s.ready && !offline, chevron = false,
+    ) {
+        open = true
+        q = ""
+        scope.launch { list = runCatching { folders?.invoke() }.getOrNull().orEmpty() }
+    }
+    if (open) {
+        fun pick(path: String?) { open = false; scope.launch { s.put("defaultFolder", path) } }
+        val rows = FolderSearch.rows(list, q)
+        AlertDialog(
+            onDismissRequest = { open = false },
+            title = { Text(tr(SettingsTree.Behavior.DEFAULT_FOLDER)) },
+            text = {
+                Column {
+                    OutlinedTextField(q, { q = it }, singleLine = true, placeholder = { Text(tr("Search folders, or type a path")) }, modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done))
+                    LazyColumn(Modifier.heightIn(max = 360.dp).padding(top = 8.dp)) {
+                        if (q.isBlank()) item { FolderPick(tr("No default folder"), null, current == null) { pick(null) } }
+                        items(rows, key = { (if (it.typed) "t:" else "f:") + it.path }) { r ->
+                            if (r.typed) FolderPick(tr("Use {path}", "path" to r.path), null, false) { pick(r.path) }
+                            else FolderPick(r.path.trimEnd('/').substringAfterLast('/'), r.path + if (r.recent) " · " + tr("Recent") else "", r.path == current) { pick(r.path) }
+                        }
+                        if (rows.isEmpty() && q.isNotBlank()) item { Text(tr("No folder matches."), color = LocalPalette.current.inkFaint, modifier = Modifier.padding(8.dp)) }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { open = false }) { Text(tr("Cancel")) } },
+        )
+    }
+}
+
+@Composable
+private fun FolderPick(title: String, sub: String?, on: Boolean, onClick: () -> Unit) {
+    val p = LocalPalette.current
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 4.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = p.ink, fontWeight = if (on) FontWeight.SemiBold else null, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = p.inkFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        DropdownMenu(open, onDismissRequest = { open = false }, modifier = Modifier.align(Alignment.TopEnd)) {
-            DropdownMenuItem(text = { Text(tr("No default folder"), fontWeight = if (current == null) FontWeight.SemiBold else null) }, onClick = { open = false; scope.launch { s.put("defaultFolder", null) } })
-            list.forEach { f ->
-                DropdownMenuItem(text = { Text(f.name) }, onClick = { open = false; scope.launch { s.put("defaultFolder", f.path) } })
-            }
-        }
+        if (on) Icon(Icons.Filled.Check, null, tint = p.ink, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -134,7 +179,7 @@ internal fun CompactRow(s: PersonalSettings, offline: Boolean) {
     var open by remember { mutableStateOf(false) }
     val full = s.bool("fullContext", false)
     Box {
-        SettingsRow(tr(SettingsTree.Behavior.COMPACT), value = if (full) "1M" else "400k", enabled = s.ready && !offline, chevron = false) { open = true }
+        SettingsRow(tr(SettingsTree.Accounts.COMPACT), value = if (full) "1M" else "400k", enabled = s.ready && !offline, chevron = false) { open = true }
         DropdownMenu(open, onDismissRequest = { open = false }, modifier = Modifier.align(Alignment.TopEnd)) {
             listOf("400k" to false, "1M" to true).forEach { (label, on) ->
                 DropdownMenuItem(text = { Text(label, fontWeight = if (on == full) FontWeight.SemiBold else null) }, onClick = { open = false; scope.launch { s.put("fullContext", on) } })
@@ -214,11 +259,24 @@ internal class SpeechSettings(
 
     suspend fun read() { state = runCatching { load?.invoke() }.getOrNull() }
 
-    suspend fun put(patch: Map<String, Any?>, shown: SpeechPrefs) {
+    /** `record`: offer Undo in the toast, as the web's voice settings (VoiceSettings.tsx): the same keys back to what
+     *  they were. Not for the Undo itself. */
+    suspend fun put(patch: Map<String, Any?>, shown: SpeechPrefs, record: Boolean = true) {
         val was = state ?: return
         state = was.copy(prefs = shown)
         runCatching { save?.invoke(patch) }
-            .onSuccess { p -> if (p != null) state = was.copy(prefs = p); note = null }
+            .onSuccess { p ->
+                if (p != null) state = was.copy(prefs = p); note = null
+                if (record) {
+                    val back = buildMap<String, Any?> {
+                        if ("languages" in patch) put("languages", was.prefs.languages)
+                        if ("language" in patch) put("language", "auto")
+                        if ("words" in patch) put("words", was.prefs.words.map(::wordBody))
+                        if ("snippets" in patch) put("snippets", was.prefs.snippets.map(::snippetBody))
+                    }
+                    dev.taskdesk.mobile.SettingsUndo.record(tr("Changed the voice settings")) { put(back, was.prefs, record = false) }
+                }
+            }
             .onFailure { state = was; note = Note(false, it.message ?: tr("Did not work")) }
     }
 }

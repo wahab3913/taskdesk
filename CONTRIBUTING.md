@@ -14,10 +14,11 @@ You do not need to write code to help: **an issue is enough.** The Taskdesk team
 Taskdesk is built with coding agents, and the easiest way to report a bug or an idea is to let one do it. In Taskdesk, Report a bug (⇧Q) › Take it to GitHub, or Report it on an error card, starts a task that does the steps below with your GitHub login. Any other agent can follow them too:
 
 1. Search open and closed issues and pull requests first. Already there: add what is new as a comment instead of a new issue.
-2. Open the issue with the matching template (bug report or feature request), with the error, the stack trace and the versions.
+2. Open the issue with the matching template (bug report or feature request), with steps to reproduce, expected and actual behavior, versions and relevant error details.
 3. Post nothing private: issues are public. No names, emails, hosts, IP addresses, home paths, tokens, chat text or customer data.
-4. Optional, when you can fix it: a branch with the change and a test, `pnpm typecheck` and `pnpm test`, and a pull request that says `Fixes #<issue>`. Ideas bigger than a small change: the issue first.
-5. Leave the merge to the maintainers.
+4. Review the text and post the report.
+
+If you decide to contribute a fix separately, see [Pull requests](#pull-requests).
 
 Taskdesk can also send a report privately to the team (Send privately); use that for anything you do not want in public.
 
@@ -63,7 +64,7 @@ env -u TASKDESK_SOCKET -u TASKDESK_ADMIN_SOCKET TASKDESK_DATA=/tmp/td-test TASKD
 
 - Before starting on an issue, check its comments and open pull requests first, and leave a short comment saying you take it so nobody else duplicates the work. A claim with no PR after ~3 days is free again.
 - One topic per pull request. Describe what changes for the person who uses Taskdesk, and how you checked it.
-- Before you push: `pnpm typecheck` and `pnpm test`. CI runs both and a build, plus `pnpm licenses:check` (run it when you change dependencies) and `shellcheck -S warning` on every shell script (when you change one: `shellcheck -S warning <file>`; CI finds the scripts itself, every `*.sh` and every file with a sh or bash shebang).
+- Before you push: `pnpm typecheck` and `pnpm test`. `pnpm test` gives every test file a data folder of its own under the tmp folder, never your real `~/.taskdesk`; to run one file by hand: `node --import ./server/testenv.ts --test server/x.test.ts`. CI runs both and a build, plus `pnpm licenses:check` (run it when you change dependencies) and `shellcheck -S warning` on every shell script (when you change one: `shellcheck -S warning <file>`; CI finds the scripts itself, every `*.sh` and every file with a sh or bash shebang).
 - UI changes: add a screenshot or a short video. Build with the shared parts and tokens ([docs/design-system.md](docs/design-system.md), the gallery at `#/design`); `pnpm design:check` runs in CI, and the "Design audit" workflow checks every page in a browser.
 - Keyboard first: every new action gets a key, shows it in its tooltip and is listed in the `?` help and the ⌘K palette.
 - No keys, tokens or personal data in code, tests or fixtures.

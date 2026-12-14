@@ -51,7 +51,21 @@ const clip = s => String(s ?? '').replace(/\r/g, '').trim().slice(0, MAX_TEXT)
 
 // ---- Gmail ----
 
-const b64 = s => Buffer.from(String(s ?? '').replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+/** A text part's body as text, in the charset its Content-Type names: Gmail gives the part's own bytes, so a mail in
+ * ISO-8859-1, Windows-1252, Shift_JIS or KOI8-R read as UTF-8 lost its letters ("Grüße" showed two U+FFFD for "üß").
+ * No charset, or one the runtime does not know: UTF-8, as before. */
+function partText(p) {
+  const bytes = Buffer.from(String(p.body.data).replace(/-/g, '+').replace(/_/g, '/'), 'base64')
+  const charset = /charset\s*=\s*"?([^";\s]+)/i.exec(header(p, 'Content-Type'))?.[1]
+  if (charset) {
+    try {
+      return new TextDecoder(charset).decode(bytes)
+    } catch {
+      /* a charset the runtime does not know */
+    }
+  }
+  return bytes.toString('utf8')
+}
 
 /** One RFC 2047 encoded-word ("=?charset?B?…?=" / "=?charset?Q?…?=") as text; a word that is malformed or in a
  * charset we do not read stays as it came. */
@@ -66,9 +80,7 @@ function decodeWord(m) {
             w[3].replace(/_/g, ' ').replace(/=([0-9a-f]{2})/gi, (_x, hex) => String.fromCharCode(parseInt(hex, 16))),
             'latin1',
           )
-    const cs = w[1].toLowerCase().replace(/[^a-z0-9]/g, '')
-    if (cs === 'utf8') return raw.toString('utf8')
-    if (cs === 'iso88591' || cs === 'latin1' || cs === 'usascii' || cs === 'ascii') return raw.toString('latin1')
+    return new TextDecoder(w[1]).decode(raw)
   } catch {
     /* undecodable: as it came */
   }
@@ -93,8 +105,9 @@ const header = (p, name) => decodeWords(p?.headers?.find(h => h.name.toLowerCase
 /** "Jane Weber <jane@example.com>" → { name: "Jane Weber", email: "jane@example.com" }. */
 export function parseAddress(v) {
   const s = String(v ?? '').trim()
-  const m = s.match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/)
-  if (m) return { name: m[1].trim() || m[2].trim(), email: m[2].trim().toLowerCase() }
+  // A quoted name may hold escaped quotes ("Robert \"Bob\" Smith" <bob@x>); anything else reads as before.
+  const m = s.match(/^\s*(?:"((?:[^"\\]|\\.)*)"|"?([^"<]*?)"?)\s*<([^>]+)>\s*$/)
+  if (m) return { name: (m[1]?.replace(/\\(.)/g, '$1') ?? m[2]).trim() || m[3].trim(), email: m[3].trim().toLowerCase() }
   return { name: s, email: s.toLowerCase() }
 }
 
@@ -125,36 +138,148 @@ export function tidyText(t) {
     .trim()
 }
 
+// Mail text comes from anyone who can write to the person, and on this computer it is read inside the service: every
+// step here takes time in step with the mail's size. A regex like <x[\s\S]*?<\/x> searches the whole rest of the text
+// again for each opener that is never closed: a crafted mail of 200 KB kept the service busy 12 s.
+
+/** Each block an opener starts and the first `</name>` after it ends goes, any case, as `<name…>[\s\S]*?<\/name>`
+ * with the i flag would take it (`opener(s, from)`: the first opener at or after `from`, as { index, end, name }).
+ * With `nested`, a block ends at its matching close instead: tags of the same name inside it count depth, so
+ * `<div hidden><div>a</div>b</div>` goes whole; an opener without a matching close falls back to the first close.
+ * A block without any close stays. Where each closing tag is (and which opener it matches) comes from one pass over
+ * the text, so an opener never searches the rest of it again. */
+function dropBlocks(s, opener, nested = false) {
+  let closes = null
+  let match = null
+  const next = new Map()
+  let out = ''
+  let cur = 0
+  for (let from = 0, o; (o = opener(s, from)); ) {
+    const name = o.name.toLowerCase()
+    from = o.index + 1
+    if (!closes) {
+      closes = new Map()
+      for (const c of s.matchAll(/<\/(\w+)>/g)) {
+        const k = c[1].toLowerCase()
+        if (!closes.has(k)) closes.set(k, [])
+        closes.get(k).push(c.index)
+      }
+    }
+    if (nested && !match) {
+      // Each close matches the last open tag of its name still open: one stack per name, one pass.
+      match = new Map()
+      const open = new Map()
+      for (const t of s.matchAll(/<(\/?)(\w+)(>?)/g)) {
+        const k = t[2].toLowerCase()
+        if (!t[1]) {
+          if (!open.has(k)) open.set(k, [])
+          open.get(k).push(t.index)
+        } else if (t[3] && open.get(k)?.length) match.set(open.get(k).pop(), t.index)
+      }
+    }
+    const paired = match?.get(o.index)
+    let close
+    if (paired !== undefined && paired >= o.end) close = paired
+    else {
+      const at = closes.get(name) ?? []
+      // Openers come in order, so the first close after this one is never before the one found for the last.
+      let i = next.get(name) ?? 0
+      while (i < at.length && at[i] < o.end) i++
+      next.set(name, i)
+      if (i === at.length) continue
+      close = at[i]
+    }
+    out += s.slice(cur, o.index)
+    cur = from = close + name.length + 3
+  }
+  return out + s.slice(cur)
+}
+
+const BLOCK = /<(head|style|script|title)/gi
+/** The next <head, <style, <script or <title. */
+function blockAt(s, from) {
+  BLOCK.lastIndex = from
+  const m = BLOCK.exec(s)
+  return m && { index: m.index, end: BLOCK.lastIndex, name: m[1] }
+}
+
+/** The next tag whose attributes say display:none, read as `<(\w+)[^>]*display\s*:\s*none[^>]*>` reads it: the tag
+ * ends at the first `>`, and its whole name counts. The tags between two `>` share that `>` and the display:none
+ * found before it, so each stretch of the text is searched once. */
+function hiddenTags() {
+  const tag = /<(?=(\w+))\1/g
+  let gt = -1
+  let last = -1
+  return (s, from) => {
+    tag.lastIndex = from
+    for (let m; (m = tag.exec(s)); ) {
+      const e = tag.lastIndex
+      if (gt < e) {
+        gt = s.indexOf('>', e)
+        if (gt < 0) return null
+        last = -1
+        for (const d of s.slice(e, gt).matchAll(/display\s*:\s*none/gi)) last = e + d.index
+      }
+      if (last >= e) return { index: m.index, end: gt + 1, name: m[1] }
+    }
+    return null
+  }
+}
+
+/** `re` (global) on `s` only up to the last `end`: a match of `re` ends with `end`, so none starts after it. Without the
+ * cut, each opener after the last `end` scans to the end of the text and fails. */
+const upToLast = (s, end, re, to) => {
+  const i = s.lastIndexOf(end)
+  return i < 0 ? s : s.slice(0, i + end.length).replace(re, to) + s.slice(i + end.length)
+}
+
+/** The Inbox keeps MAX_TEXT characters of a mail; HTML past the first 2 MB is never read (a cap on the work, too). */
+const MAX_HTML_READ = 2_000_000
+
 function htmlToText(h) {
-  return decodeEntities(
-    String(h)
-      .replace(/<(head|style|script|title)[\s\S]*?<\/\1>/gi, '')
-      // Hidden preheaders and tracking text (display:none) are not part of what the person sees.
-      .replace(/<(\w+)[^>]*display\s*:\s*none[^>]*>[\s\S]*?<\/\1>/gi, '')
-      .replace(/<!--[\s\S]*?-->/g, '')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(p|div|li|tr|table|h\d|blockquote)>/gi, '\n')
-      .replace(/<\/td>/gi, ' ')
-      .replace(/<[^>]+>/g, ''),
-  )
+  // Hidden preheaders and tracking text (display:none) are not part of what the person sees.
+  const t = upToLast(dropBlocks(dropBlocks(String(h).slice(0, MAX_HTML_READ), blockAt), hiddenTags(), true), '-->', /<!--[\s\S]*?-->/g, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|table|h\d|blockquote)>/gi, '\n')
+    .replace(/<\/td>/gi, ' ')
+  return decodeEntities(upToLast(t, '>', /<[^>]+>/g, ''))
+}
+
+/** The body of a payload in one type (text/plain or text/html): the first part of that type, except in a
+ *  multipart/mixed, where the parts of that type that follow it belong to it too. iPhone and Apple Mail put a photo or
+ *  a PDF between two text parts of one mail; the text after it is the same mail ("…the two tiles: [photo] Which one?").
+ *  skip(p): a part of that type that is not the body (an attachment). */
+function bodyPart(p, type, skip) {
+  if (!p) return null
+  const mime = String(p.mimeType ?? '').toLowerCase()
+  if (mime === type) return p.body?.data && !skip(p) ? partText(p) : null
+  const kids = p.parts ?? []
+  for (let i = 0; i < kids.length; i++) {
+    const t = bodyPart(kids[i], type, skip)
+    if (!t) continue
+    if (mime !== 'multipart/mixed') return t
+    // Only parts of the type itself: a forwarded mail or another alternative later in the mail is not this text.
+    const more = kids.slice(i + 1).filter((c) => String(c.mimeType ?? '').toLowerCase() === type).map((c) => bodyPart(c, type, skip)).filter(Boolean)
+    if (!more.length) return t
+    if (type !== 'text/html') return [t, ...more].join('')
+    // Each HTML part is a document of its own: the bodies of the later ones go inside the first one's body.
+    const rest = more.map((h) => h.match(/<body[^>]*>([\s\S]*)<\/body>/i)?.[1] ?? h).join('')
+    const end = t.search(/<\/body>/i)
+    return end < 0 ? t + rest : t.slice(0, end) + rest + t.slice(end)
+  }
+  return null
 }
 
 /** The readable body of a Gmail message payload: text/plain first, else text/html as text. */
 export function bodyOf(payload) {
-  const walk = (p, type) => {
-    if (!p) return null
-    if (p.mimeType === type && p.body?.data) return b64(p.body.data)
-    for (const c of p.parts ?? []) {
-      const t = walk(c, type)
-      if (t) return t
-    }
-    return null
-  }
-  const plain = walk(payload, 'text/plain')
+  const isAttachment = (p) => Boolean(p.filename) || /^\s*attachment\b/i.test(header(p, 'Content-Disposition'))
+  const plain = bodyPart(payload, 'text/plain', isAttachment)
   if (plain && tidyText(plain)) return tidyText(plain)
-  const html = walk(payload, 'text/html')
+  const html = bodyPart(payload, 'text/html', isAttachment)
   return html ? tidyText(htmlToText(html)) : ''
 }
+
+const QUOTE_HEAD = /^\s*(On .{4,200} wrote:|Am .{4,200} schrieb .{1,200}:)\s*$/
 
 /** Cuts the quoted earlier mail off a reply ("On … wrote:", "Am … schrieb …:", "> " lines, Outlook's "From:" block). */
 export function stripQuoted(text) {
@@ -162,7 +287,13 @@ export function stripQuoted(text) {
   const out = []
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i]
-    if (/^\s*(On .{4,200} wrote:|Am .{4,200} schrieb .{1,200}:)\s*$/.test(l)) break
+    if (QUOTE_HEAD.test(l)) break
+    // Gmail wraps its plain text at about 76 characters, so a long "On … Jane Weber <jane@…>" ends on the next line
+    // ("wrote:"). Only with an address in it: "On second thought," then "I wrote:" is the person's own text. And not
+    // when the next line is itself quoted ("> wrote:"): that line goes, and the one before it stays.
+    const next = (lines[i + 1] ?? '').trim()
+    const two = `${l.trimEnd()} ${next}`
+    if (/^\s*(On|Am)\s/.test(l) && !next.startsWith('>') && /@/.test(two) && QUOTE_HEAD.test(two)) break
     if (/^\s*-{2,}\s*(Original Message|Ursprüngliche Nachricht)\s*-{2,}/i.test(l)) break
     if (/^\s*(From|Von):\s/.test(l) && /^\s*(Sent|Gesendet|Date|Datum):\s/.test(lines[i + 1] ?? '')) break
     if (/^\s*>/.test(l)) continue
@@ -507,11 +638,12 @@ export async function slackCall(fetcher, token, method, params = {}) {
 /** Slack's markup as plain text: mentions and channels by name, links as "label (url)", entities decoded. */
 export function slackText(text, names = {}) {
   return String(text ?? '')
-    .replace(/<@([A-Z0-9]+)(\|[^>]*)?>/g, (_, id) => `@${names[id] ?? id}`)
-    .replace(/<#[A-Z0-9]+\|([^>]*)>/g, '#$1')
+    // [^<>]: without a closing '>' a match cannot run past the next '<', so a long text of '<@A' stays linear.
+    .replace(/<@([A-Z0-9]+)(\|[^<>]*)?>/g, (_, id) => `@${names[id] ?? id}`)
+    .replace(/<#[A-Z0-9]+\|([^<>]*)>/g, '#$1')
     .replace(/<!(here|channel|everyone)>/g, '@$1')
-    .replace(/<(https?:[^|>]+)\|([^>]+)>/g, '$2 ($1)')
-    .replace(/<(https?:[^>]+)>/g, '$1')
+    .replace(/<(https?:[^|<>]+)\|([^<>]+)>/g, '$2 ($1)')
+    .replace(/<(https?:[^<>]+)>/g, '$1')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&amp;/g, '&')
@@ -1091,6 +1223,11 @@ export async function gmailAction(a, { fetcher = fetch, dir = CONFIG_DIR } = {})
 const MAX_HTML = 600_000
 const MAX_INLINE = 400_000
 const MAX_INLINE_N = 8
+/** Characters of data: addresses one thread may hold in all. Each mention of a cid: address becomes a whole copy of the
+ *  image, so a small mail that names one image a thousand times would grow to hundreds of MB; the input limits above
+ *  only cover what is fetched. 8 images of MAX_INLINE, each named once, fit. */
+export const MAX_INLINE_TOTAL = 8_000_000
+const mentions = (html, needle) => html.split(needle).length - 1
 
 /** The parts of a Gmail payload: the HTML body, the plain body, attachments and inline images (by Content-ID). Pure. */
 export function mailParts(payload) {
@@ -1104,11 +1241,12 @@ export function mailParts(payload) {
       const f = { name: p.filename, size: p.body?.size ?? 0, mime: type, id: p.body?.attachmentId }
       if (cid && type.startsWith('image/') && !disp.startsWith('attachment')) out.inline.push({ ...f, cid })
       else out.files.push(f)
-    } else if (type === 'text/html' && p.body?.data && out.html == null) out.html = b64(p.body.data)
-    else if (type === 'text/plain' && p.body?.data && out.text == null) out.text = b64(p.body.data)
+    }
     for (const c of p.parts ?? []) walk(c)
   }
   walk(payload)
+  out.html = bodyPart(payload, 'text/html', (p) => Boolean(p.filename))
+  out.text = bodyPart(payload, 'text/plain', (p) => Boolean(p.filename))
   return out
 }
 
@@ -1124,18 +1262,25 @@ export async function readMail(a, { fetcher = fetch, dir = CONFIG_DIR } = {}) {
     // The thread's labels (Gmail shows a thread starred when one of its messages is).
     const labels = [...new Set((th.messages ?? []).flatMap(m => m.labelIds ?? []))].filter(l => typeof l === 'string' && LABEL_ID.test(l))
     let budget = MAX_INLINE_N
+    let room = MAX_INLINE_TOTAL
     const messages = []
     for (const m of th.messages ?? []) {
       const parts = mailParts(m.payload)
       let html = parts.html && parts.html.length <= MAX_HTML ? parts.html : null
       if (html) {
         for (const img of parts.inline) {
-          if (!html.includes(`cid:${img.cid}`) || !img.id || img.size > MAX_INLINE || budget <= 0) continue
+          const ref = `cid:${img.cid}`
+          const n = mentions(html, ref)
+          // An image that would not fit stays a cid: address and is not fetched (Gmail's size is the decoded size).
+          if (!n || !img.id || img.size > MAX_INLINE || budget <= 0 || n * Math.ceil((img.size * 4) / 3) > room) continue
           budget--
           try {
             const att = await get(`/messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(img.id)}`)
             const data = String(att.data ?? '').replace(/-/g, '+').replace(/_/g, '/')
-            html = html.split(`cid:${img.cid}`).join(`data:${img.mime};base64,${data}`)
+            const address = `data:${img.mime};base64,${data}`
+            if (data.length > Math.ceil((MAX_INLINE * 4) / 3) + 4 || n * address.length > room) continue
+            room -= n * address.length
+            html = html.split(ref).join(address)
           } catch {}
         }
       }

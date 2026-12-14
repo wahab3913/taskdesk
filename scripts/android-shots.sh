@@ -13,49 +13,68 @@ adb shell settings put global transition_animation_scale 0
 adb shell settings put global animator_duration_scale 0
 
 shot() { adb shell screencap -p "/sdcard/$1.png"; adb pull "/sdcard/$1.png" "$out/$1.png" >/dev/null; }
-# Taps the element whose accessibility text starts with $1 (uiautomator dump).
-tap() {
-  for _ in $(seq 1 15); do tap_once "$1" && return 0; sleep 3; done
-  echo "no element: $1" >&2; return 1
+
+dump_ui() {
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null &&
+    adb pull /sdcard/ui.xml "$out/ui.xml" >/dev/null
 }
-tap_once() {
-  adb shell uiautomator dump /sdcard/ui.xml >/dev/null
-  adb pull /sdcard/ui.xml "$out/ui.xml" >/dev/null
-  local x y; read -r x y < <(python3 - "$out/ui.xml" "$1" <<'PY'
-import re, sys
-xml = open(sys.argv[1], encoding="utf8").read()
-for m in re.finditer(r'<node[^>]*content-desc="([^"]*)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml):
-    if m.group(1).startswith(sys.argv[2]):
-        a, b, c, d = map(int, m.groups()[1:])
-        print((a + c) // 2, (b + d) // 2)
+
+start_map() {
+  adb shell am force-stop "$pkg"
+  adb shell am start -n "$pkg/.MainActivity" --ez demo true --es open devices
+}
+
+wait_for_map() {
+  for attempt in $(seq 1 20); do
+    if dump_ui && grep -Fq 'text="Taskdesk network"' "$out/ui.xml"; then return 0; fi
+    # Deliver the page intent again after startup if the first frame was still the welcome page.
+    if [ "$attempt" -eq 5 ]; then
+      adb shell am start -n "$pkg/.MainActivity" --ez demo true --es open devices
+    fi
+    sleep 2
+  done
+  echo "The Environments map did not load" >&2
+  return 1
+}
+
+tap_card() {
+  dump_ui
+  local x y
+  read -r x y < <(python3 - "$out/ui.xml" "$1" <<'PYMAP'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+for node in ET.parse(sys.argv[1]).iter("node"):
+    if node.get("content-desc", "") == sys.argv[2]:
+        left, top, right, bottom = map(int, re.findall(r"\d+", node.attrib["bounds"]))
+        print((left + right) // 2, (top + bottom) // 2)
         break
 else:
-    sys.exit(1)
-PY
+    sys.exit(f"Map card not found: {sys.argv[2]}")
+PYMAP
   )
-  [ -n "$x" ] || return 1
   adb shell input tap "$x" "$y"
 }
 
-launch() {
-  adb shell am force-stop "$pkg"
-  adb shell am start -n "$pkg/.MainActivity" --ez demo true --es open devices
-  # The map is there once the dump names "This device" (the emulator can be slow to start the app).
-  for _ in $(seq 1 20); do
-    adb shell uiautomator dump /sdcard/ui.xml >/dev/null && adb pull /sdcard/ui.xml "$out/ui.xml" >/dev/null && grep -q 'This device' "$out/ui.xml" && break
-    sleep 3
-  done
-  sleep 2
+show_details() {
+  local width height
+  read -r width height < <(adb shell wm size | tail -1 | tr -d '\r' | awk '{split($NF, size, "x"); print size[1], size[2]}')
+  adb shell input swipe "$((width / 2))" "$((height * 9 / 10))" "$((width / 2))" "$((height * 2 / 5))" 400
+  sleep 1
 }
-launch
+
+start_map
+wait_for_map
 shot 1-environments-map
-# The details sit under the map: scroll from the strip below it (a drag on the map moves the map).
-down() { adb shell input swipe 540 2250 540 900 400; sleep 1; }
-tap "Build server" ; sleep 1
-down
+
+tap_card "Build server"
+show_details
 shot 2-environments-map-details
-launch
-tap "Old box" ; sleep 1
-down
+
+start_map
+wait_for_map
+tap_card "Old box"
+show_details
 shot 3-environments-map-offline
 rm -f "$out/ui.xml"

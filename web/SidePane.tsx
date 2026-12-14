@@ -8,8 +8,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { I } from "./icons.tsx";
 import { Md } from "./md.tsx";
 import { useT } from "./i18n.ts";
-import { baseName, crumbs, humanSize, isMarkdown, joinPath, splitDiff, statusWord, type FileDiff } from "./sidepane.ts";
-import { Button, CloseX, IconButton, Segmented, SkeletonRows } from "./ui.tsx";
+import { baseName, crumbs, humanSize, isMarkdown, joinPath, splitDiff, statusWord, withLineEnds, type FileDiff } from "./sidepane.ts";
+import { Button, CloseX, IconButton, Segmented, Shimmer, SkeletonRows } from "./ui.tsx";
 import { Textarea } from "./components/ui/textarea.tsx";
 
 // The Files tab keeps its folder per task while it is open (a breadcrumb in a file tab can set it).
@@ -169,9 +169,18 @@ function setOpen(taskId: string, f: (s: OpenFiles) => OpenFiles) {
   keepOpen();
   openListeners.forEach((l) => l());
 }
-/** Open a file of the task's folder in its Files tab (at a line, when given). The caller shows the tab. */
-export const openInFiles = (taskId: string, path: string, line?: number) => setOpen(taskId, (s) => openFile(s, path, line));
-function useOpenFiles(taskId: string): OpenFiles {
+/** Open a file of the task's folder in a Files tab (at a line, when given). The caller shows the tab. `key`: the tab's
+ *  own store (paneltabs.ts `instKey`: the task's id for its first Files tab, `<task>~n` for the n-th). */
+export const openInFiles = (key: string, path: string, line?: number) => setOpen(key, (s) => openFile(s, path, line));
+/** A Files tab that closed (not the task's first one, whose open files stay for the next time): its open files go. */
+export function dropFiles(key: string) {
+  loadOpen();
+  if (!opened.delete(key)) return;
+  keepOpen();
+  openListeners.forEach((l) => l());
+}
+/** The open files of a Files tab's store, kept up to date (the tab strip names a Files tab by its file). */
+export function useOpenFiles(key: string): OpenFiles {
   loadOpen();
   const [, bump] = useState(0);
   useEffect(() => {
@@ -179,13 +188,16 @@ function useOpenFiles(taskId: string): OpenFiles {
     openListeners.add(f);
     return () => void openListeners.delete(f);
   }, []);
-  return opened.get(taskId) ?? NO_FILES;
+  return opened.get(key) ?? NO_FILES;
 }
+/** All Files tabs' open files (read in render; `useOpenFiles` subscribes). */
+export const openFilesOf = (key: string): OpenFiles => (loadOpen(), opened.get(key) ?? NO_FILES);
 
 
-export function FilesView({ taskId, folder }: { taskId: string; folder: string }) {
+/** `store`: where this tab keeps its open files (several Files tabs of one task each have their own). */
+export function FilesView({ taskId, folder, store = taskId }: { taskId: string; folder: string; store?: string }) {
   const tr = useT();
-  const files = useOpenFiles(taskId);
+  const files = useOpenFiles(store);
   const [raw, setRaw] = useState("");
   const query = readQuery(raw);
   const [view, setView] = useState<"tree" | "list">("tree");
@@ -248,7 +260,7 @@ export function FilesView({ taskId, folder }: { taskId: string; folder: string }
     };
   }, [text, hits, taskId]);
 
-  const open = (path: string, line?: number) => openInFiles(taskId, path, line);
+  const open = (path: string, line?: number) => openInFiles(store, path, line);
   const toggle = (dir: string) =>
     setExpanded((s) => {
       const n = new Set(s);
@@ -275,7 +287,7 @@ export function FilesView({ taskId, folder }: { taskId: string; folder: string }
   );
   const tree = (dir: string, depth: number): ReactNode => {
     const l = kids.get(dir);
-    if (!l) return <li className="fv-wait">{tr("Loading…")}</li>;
+    if (!l) return <li className="fv-wait"><Shimmer>{tr("Loading…")}</Shimmer></li>;
     if ("error" in l) return <li className="fv-wait err">{l.error}</li>;
     if (!l.entries.length && depth === 0) return <li className="fv-wait">{tr("This folder is empty.")}</li>;
     return (
@@ -304,7 +316,7 @@ export function FilesView({ taskId, folder }: { taskId: string; folder: string }
 
   let body: ReactNode;
   if (query.kind === "text") {
-    if (!hits || hits.q !== text) body = <li className="fv-wait">{tr("Searching…")}</li>;
+    if (!hits || hits.q !== text) body = <li className="fv-wait"><Shimmer>{tr("Searching…")}</Shimmer></li>;
     else if ("error" in hits) body = <li className="fv-wait err">{hits.error}</li>;
     else if (!hits.hits.length) body = <li className="fv-wait">{tr("No file holds this text.")}</li>;
     else
@@ -333,7 +345,7 @@ export function FilesView({ taskId, folder }: { taskId: string; folder: string }
         </>
       );
   } else if (query.kind === "name" || view === "list") {
-    if (!all) body = <li className="fv-wait">{tr("Loading…")}</li>;
+    if (!all) body = <li className="fv-wait"><Shimmer>{tr("Loading…")}</Shimmer></li>;
     else if ("error" in all) body = <li className="fv-wait err">{all.error}</li>;
     else {
       const paths = query.kind === "name" ? filterPaths(all.paths, query.words) : all.paths.slice(0, 2000);
@@ -360,7 +372,7 @@ export function FilesView({ taskId, folder }: { taskId: string; folder: string }
                     <I.code />
                     <span>{baseName(p)}</span>
                   </Button>
-                  <CloseX className="sp-tab-x" label={tr("Close {name}", { name: baseName(p) })} onClick={() => setOpen(taskId, (s) => closeFile(s, p))} />
+                  <CloseX className="sp-tab-x" label={tr("Close {name}", { name: baseName(p) })} onClick={() => setOpen(store, (s) => closeFile(s, p))} />
                 </span>
               ))}
             </div>
@@ -427,7 +439,7 @@ export function FilesView({ taskId, folder }: { taskId: string; folder: string }
               <DropdownMenuItem onSelect={() => { setRaw("? "); setTimeout(() => filterRef.current?.focus(), 0); }}>
                 <I.search /> {tr("Search in the files")}
               </DropdownMenuItem>
-              <DropdownMenuItem disabled={!files.open.length} onSelect={() => setOpen(taskId, () => NO_FILES)}>
+              <DropdownMenuItem disabled={!files.open.length} onSelect={() => setOpen(store, () => NO_FILES)}>
                 <I.close /> {tr("Close all open files")}
               </DropdownMenuItem>
             </DropdownMenuContent>
@@ -493,7 +505,7 @@ export function FileView({ taskId, folder, path, line, onFolder }: { taskId: str
 
   const edit = (v: string) => {
     setText(v);
-    pending.current = v;
+    pending.current = withLineEnds(v, file?.text ?? "");
     setSave("idle");
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => void flush(), 700);

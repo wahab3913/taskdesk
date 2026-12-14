@@ -5,203 +5,217 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.taskdesk.mobile.EnvMap
-import dev.taskdesk.mobile.api.Place
 import dev.taskdesk.mobile.tr
 
-/**
- * Settings › Environments as a map (the web's EnvironmentsMap.tsx and the iPhone's EnvMapView; rules in EnvMap.kt, cases
- * web/envmap.cases.json): the device you use on top, this server under it, the other environments below. Each line says how it
- * connects (green: in use, grey: standby, dashed: offline). Drag to move, pinch to zoom, the button to fit; tap a machine for
- * its details and actions.
- */
 @Composable
-fun EnvMapView(places: List<Place>?, admin: Boolean, route: String, onDefault: (Place) -> Unit, onRemove: (Place) -> Unit) {
+internal fun EnvMapView(
+    devices: List<EnvMap.EnvDevice>, selected: String?, onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier, full: Boolean = false, onExpand: (() -> Unit)? = null,
+) {
     val p = LocalPalette.current
     val density = LocalDensity.current.density
-    var v by remember { mutableStateOf(EnvMap.View(1.0, 0.0, 0.0)) }
-    var moved by remember { mutableStateOf(false) }
-    var boxSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-    var q by remember { mutableStateOf("") }
-    var sel by remember { mutableStateOf<String?>(null) }
-    var confirmRemove by remember { mutableStateOf<String?>(null) }
-
-    val thisDevice = tr("This device")
-    val thisServer = tr("This server")
-    val routeText = tr(route)
-    val graph = remember(places, thisDevice, thisServer, routeText) { EnvMap.buildGraph(places ?: emptyList(), thisDevice, "phone", routeText, thisServer) }
-    val layout = remember(graph) { EnvMap.layout(graph) }
-    val canvasH = minOf(560.0, layout.height + 16)
-    val viewW = boxSize.width / density.toDouble()
-    val found = remember(graph, q) { EnvMap.match(graph.nodes, q) }
-    val searching = q.isNotBlank()
-    fun fit() { moved = false; v = EnvMap.fit(viewW, canvasH, layout.width, layout.height) }
-    LaunchedEffect(boxSize, layout.width, layout.height) { if (!moved) fit() }
-    LaunchedEffect(sel) { confirmRemove = null }
-
-    fun stateText(s: EnvMap.LinkState) = when (s) { EnvMap.LinkState.USE -> tr("In use"); EnvMap.LinkState.STANDBY -> tr("Standby"); EnvMap.LinkState.OFF -> tr("Offline") }
-    fun lineColor(s: EnvMap.LinkState) = if (s == EnvMap.LinkState.USE) p.live else p.inkFaint
-    fun glyph(i: String) = when (i) { "laptop" -> "💻"; "globe" -> "🌐"; "phone" -> "📱"; else -> "🖥" }
-    fun sub(n: EnvMap.Node): String {
-        var s = if (n.place?.status?.ok == false) tr("Offline") else if (n.tasks == 1) tr("1 task running") else if (n.tasks > 1) tr("{n} tasks running", "n" to n.tasks) else tr("Standby")
-        if (n.kind == EnvMap.Kind.ENV && n.via != null) s = tr(n.via) + " · " + s
-        if (n.isDefault) s += " · " + tr("New tasks")
-        return s
-    }
-
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(q, { q = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, placeholder = { Text(tr("Find an environment")) })
-        Box(
-            Modifier.fillMaxWidth().height(canvasH.dp).clip(RoundedCornerShape(14.dp)).background(p.surface).border(0.5.dp, p.line, RoundedCornerShape(14.dp))
-                .semantics { contentDescription = tr("Map of the environments") }
-                .onSizeChanged { boxSize = it }
-                .pointerInput(Unit) {
-                    detectTransformGestures { centroid, pan, zoom, _ ->
-                        moved = true
-                        val z = EnvMap.zoom(v, zoom.toDouble(), centroid.x / density.toDouble(), centroid.y / density.toDouble())
-                        v = EnvMap.View(z.s, z.x + pan.x / density, z.y + pan.y / density)
-                    }
-                }
-                .clipToBounds(),
-        ) {
-            if (places == null) CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), strokeWidth = 2.dp)
-            else Box(
-                Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).size(layout.width.dp, layout.height.dp)
-                    .graphicsLayer {
-                        transformOrigin = TransformOrigin(0f, 0f)
-                        scaleX = v.s.toFloat(); scaleY = v.s.toFloat()
-                        translationX = (v.x * density).toFloat(); translationY = (v.y * density).toFloat()
-                    },
+    val shape = RoundedCornerShape(12.dp)
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val width = maxWidth.value.toDouble()
+        val toolbarHeight = 48.dp
+        val height = if (full) (maxHeight - toolbarHeight).value.toDouble() else 0.0
+        val wide = width >= 600
+        val layout = remember(devices, wide) { EnvMap.layoutMap(devices, wide) }
+        val fit = EnvMap.fitView(width, height, layout.w, layout.h, full)
+        var transform by remember { mutableStateOf<EnvMap.View?>(null) }
+        val view = transform ?: fit.view
+        val transformGestures = if (full) Modifier.pointerInput(fit, density) {
+            detectTransformGestures { centroid, pan, zoom, _ ->
+                val base = transform ?: fit.view
+                val at = EnvMap.Pt(centroid.x.toDouble() / density, centroid.y.toDouble() / density)
+                val next = EnvMap.zoomAt(base, zoom.toDouble(), at)
+                transform = next.copy(x = next.x + pan.x / density, y = next.y + pan.y / density)
+            }
+        } else Modifier
+        Column(Modifier.fillMaxWidth().clip(shape).background(p.surface).border(1.dp, p.line, shape)) {
+            Row(
+                Modifier.fillMaxWidth().height(toolbarHeight).padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Canvas(Modifier.size(layout.width.dp, layout.height.dp)) {
-                    for (e in layout.edges) {
-                        val dim = searching && !(e.edge.from in found && e.edge.to in found)
-                        val path = Path().apply {
-                            moveTo((e.from.x * density).toFloat(), (e.from.y * density).toFloat())
-                            e.corner?.let { lineTo((it.x * density).toFloat(), (it.y * density).toFloat()) }
-                            lineTo((e.to.x * density).toFloat(), (e.to.y * density).toFloat())
+                val center = EnvMap.Pt(width / 2, fit.h / 2)
+                IconButton(onClick = { transform = EnvMap.zoomAt(view, 1 / 1.2, center) }) {
+                    Icon(Glyphs.Minus, tr("Zoom out"), tint = p.ink)
+                }
+                IconButton(onClick = { transform = EnvMap.zoomAt(view, 1.2, center) }) {
+                    Icon(Icons.Filled.Add, tr("Zoom in"), tint = p.ink)
+                }
+                TextButton(onClick = { transform = null }) { Text(tr("Fit"), color = p.ink) }
+                onExpand?.let { TextButton(onClick = it) { Text(tr("Full size"), color = p.ink) } }
+            }
+            Box(Modifier.fillMaxWidth().height(fit.h.dp).clip(RoundedCornerShape(0.dp)).then(transformGestures)) {
+                Canvas(Modifier.matchParentSize()) {
+                    val spacing = 22.dp.toPx()
+                    var y = 8.dp.toPx()
+                    while (y < size.height) {
+                        var x = 8.dp.toPx()
+                        while (x < size.width) {
+                            drawCircle(p.inkFaint.copy(alpha = 0.35f), 1.dp.toPx(), Offset(x, y))
+                            x += spacing
                         }
-                        drawPath(
-                            path, lineColor(e.edge.state).copy(alpha = if (dim) 0.25f else 1f),
-                            style = Stroke(width = (if (e.edge.state == EnvMap.LinkState.USE) 2f else 1.5f) * density, cap = StrokeCap.Round, join = StrokeJoin.Round,
-                                pathEffect = if (e.edge.state == EnvMap.LinkState.OFF) PathEffect.dashPathEffect(floatArrayOf(5f * density, 4f * density)) else null),
-                        )
+                        y += spacing
                     }
                 }
-                for (e in layout.edges) e.mid?.let { m ->
-                    Box(Modifier.offset((m.x - 60).dp, (m.y - 10).dp).width(120.dp), contentAlignment = Alignment.Center) {
-                        Text(tr(e.edge.label), style = MaterialTheme.typography.labelSmall, color = lineColor(e.edge.state), textAlign = TextAlign.Center,
-                            modifier = Modifier.background(p.surface, RoundedCornerShape(50)).padding(horizontal = 6.dp, vertical = 2.dp))
+                Box(
+                    Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).requiredSize(layout.w.dp, layout.h.dp)
+                        .graphicsLayer {
+                            transformOrigin = TransformOrigin(0f, 0f)
+                            scaleX = view.s.toFloat()
+                            scaleY = view.s.toFloat()
+                            translationX = (view.x * density).toFloat()
+                            translationY = (view.y * density).toFloat()
+                        },
+                ) {
+                    Canvas(Modifier.matchParentSize()) {
+                        val area = layout.area
+                        drawRoundRect(p.info.copy(alpha = 0.13f).compositeOver(p.surface), Offset(area.x.dp.toPx(), area.y.dp.toPx()),
+                            Size(area.w.dp.toPx(), area.h.dp.toPx()), CornerRadius(area.r.dp.toPx()))
+                        for (line in layout.lines) {
+                            drawLine(if (line.state == "working") p.live else p.inkFaint,
+                                Offset(line.x1.dp.toPx(), line.y1.dp.toPx()), Offset(line.x2.dp.toPx(), line.y2.dp.toPx()),
+                                strokeWidth = 1.5.dp.toPx(),
+                                pathEffect = if (line.state == "offline") PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 5.dp.toPx())) else null)
+                        }
                     }
-                }
-                for (n in graph.nodes) {
-                    val b = layout.boxes[n.id] ?: continue
-                    val on = sel == n.id
-                    val dim = searching && n.id !in found
                     Row(
-                        Modifier.offset(b.x.dp, b.y.dp).size(b.w.dp, b.h.dp).alpha(if (dim) 0.3f else 1f)
-                            .clip(RoundedCornerShape(12.dp)).background(p.surface)
-                            .border(if (on) 1.5.dp else 1.dp, if (on) p.ink else p.line, RoundedCornerShape(12.dp))
-                            .semantics { contentDescription = n.name + ", " + stateText(n.state) }
-                            .clickable { sel = if (on) null else n.id }
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        Modifier.offset(layout.label.x.dp, layout.label.y.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box {
-                            Text(glyph(n.icon), style = MaterialTheme.typography.titleMedium)
-                            if (n.kind != EnvMap.Kind.CLIENT) Box(Modifier.align(Alignment.TopEnd).offset(4.dp, (-2).dp).size(9.dp).background(
-                                when (n.state) { EnvMap.LinkState.USE -> p.live; EnvMap.LinkState.OFF -> p.danger; else -> p.inkFaint }, CircleShape))
-                        }
-                        Column {
-                            Text(n.name, style = MaterialTheme.typography.titleSmall, color = p.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (n.kind != EnvMap.Kind.CLIENT) Text(sub(n), style = MaterialTheme.typography.labelSmall, color = p.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(Glyphs.Shield, contentDescription = null, modifier = Modifier.size(14.dp), tint = p.info)
+                        Text(tr("Taskdesk network"), color = p.info, style = MaterialTheme.typography.labelMedium)
+                    }
+                    for (pill in layout.pills) {
+                        Text("SSH", Modifier.offset((pill.x - 15).dp, (pill.y - 9).dp).background(p.surface, shape).padding(horizontal = 4.dp),
+                            color = p.inkMuted, style = MaterialTheme.typography.labelSmall)
+                    }
+                    for (device in devices) {
+                        val point = layout.nodes[device.id] ?: continue
+                        val card = RoundedCornerShape(9.dp)
+                        Box(
+                            Modifier.offset((point.x - layout.cardW / 2).dp, (point.y - layout.cardH / 2).dp)
+                                .size(layout.cardW.dp, layout.cardH.dp),
+                        ) {
+                            val isSelected = device.id == selected
+                            val offline = device.state == "offline"
+                            val name = if (device.me) tr("This device") else device.name
+                            Row(
+                                Modifier.fillMaxSize().clip(card).background(if (offline) p.bg.copy(alpha = 0.75f).compositeOver(p.info.copy(alpha = 0.13f).compositeOver(p.surface)) else p.bg)
+                                    .drawBehind {
+                                        drawRoundRect(
+                                            if (isSelected) p.ink else if (offline) p.inkFaint else p.line,
+                                            cornerRadius = CornerRadius(9.dp.toPx()),
+                                            style = Stroke(
+                                                width = (if (isSelected) 2 else 1).dp.toPx(),
+                                                pathEffect = if (offline && !isSelected) {
+                                                    PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 4.dp.toPx()))
+                                                } else null,
+                                            ),
+                                        )
+                                    }
+                                    .clickable { onSelect(device.id) }
+                                    .semantics {
+                                        contentDescription = name
+                                        this.selected = isSelected
+                                    }
+                                    .padding(horizontal = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val icon = when (device.kind) {
+                                    "server" -> Glyphs.Server
+                                    "phone" -> Glyphs.Phone
+                                    "ssh" -> Glyphs.Terminal
+                                    else -> Glyphs.Laptop
+                                }
+                                Box(
+                                    Modifier.size(32.dp).background(if (device.me) p.ink else p.surfaceStrong, card),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(icon, null, Modifier.size(17.dp), tint = if (device.me) p.onInk else p.inkMuted)
+                                }
+                                EnvDeviceLabel(device, inMap = true, compact = !wide)
+                            }
+                            if (device.isDefault) {
+                                Box(
+                                    Modifier.align(Alignment.TopEnd).offset(x = (-7).dp, y = (-7).dp)
+                                        .size(18.dp).background(p.ink, CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Filled.Check, tr("New sessions run here"), Modifier.size(12.dp), tint = p.onInk)
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (s in listOf(EnvMap.LinkState.USE, EnvMap.LinkState.STANDBY, EnvMap.LinkState.OFF)) {
-                Canvas(Modifier.size(18.dp, 6.dp)) {
-                    drawLine(lineColor(s), Offset(0f, size.height / 2), Offset(size.width, size.height / 2), strokeWidth = 2f * density,
-                        pathEffect = if (s == EnvMap.LinkState.OFF) PathEffect.dashPathEffect(floatArrayOf(4f * density, 3f * density)) else null)
-                }
-                Text(stateText(s), style = MaterialTheme.typography.labelSmall, color = p.inkMuted)
-            }
+    }
+}
+
+@Composable
+internal fun EnvDeviceLabel(device: EnvMap.EnvDevice, inMap: Boolean = false, compact: Boolean = false) {
+    val p = LocalPalette.current
+    val state = when (device.state) {
+        "working" -> when {
+            compact && device.tasks == 1 -> tr("1 session")
+            compact -> tr("{n} sessions", "n" to device.tasks)
+            device.tasks == 1 -> tr("Working · 1 session")
+            else -> tr("Working · {n} sessions", "n" to device.tasks)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { moved = true; v = EnvMap.zoom(v, 1 / 1.2, viewW / 2, canvasH / 2) }, modifier = Modifier.weight(1f).semantics { contentDescription = tr("Zoom out") }) { Text("−") }
-            OutlinedButton(onClick = { moved = true; v = EnvMap.zoom(v, 1.2, viewW / 2, canvasH / 2) }, modifier = Modifier.weight(1f).semantics { contentDescription = tr("Zoom in") }) { Text("+") }
-            OutlinedButton(onClick = { fit() }, modifier = Modifier.weight(2f)) { Text(tr("Fit the map"), maxLines = 1) }
+        "online" -> tr("Online")
+        "offline" -> tr("Offline")
+        else -> null
+    }
+    Column {
+        Text(if (device.me) tr("This device") else device.name, color = p.ink,
+            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val sub = if (device.me) device.netName ?: device.name else state
+        if (sub != null) Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            val working = !device.me && device.state == "working"
+            if (inMap && working) Box(Modifier.size(5.dp).background(p.live, CircleShape))
+            Text(sub, color = if (working) p.live else p.inkFaint,
+                style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        val node = graph.nodes.find { it.id == sel }
-        val machines = graph.nodes.filter { it.kind != EnvMap.Kind.CLIENT }
-        val online = machines.count { it.state != EnvMap.LinkState.OFF }
-        if (node != null && node.kind != EnvMap.Kind.CLIENT) {
-            Text(node.name + " · " + stateText(node.state) + if (node.isDefault) " · " + tr("New tasks run here") else "", style = MaterialTheme.typography.titleSmall, color = p.ink)
-            node.place?.let { pl ->
-                val line = listOfNotNull(pl.subtitle.takeIf { it.isNotEmpty() }, pl.ssh?.let { "ssh $it" }).joinToString(" · ")
-                if (line.isNotEmpty()) Text(line, style = MaterialTheme.typography.bodySmall, color = p.inkMuted)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (admin && !node.isDefault && pl.mac != true) Button(onClick = { onDefault(pl) }) { Text(tr("Use for new tasks")) }
-                    if (admin && pl.ssh != null && node.tasks == 0) OutlinedButton(onClick = {
-                        if (confirmRemove == node.id) { confirmRemove = null; sel = null; onRemove(pl) } else confirmRemove = node.id
-                    }) { Text(if (confirmRemove == node.id) tr("Tap again to remove") else tr("Remove"), color = p.danger) }
-                }
-            }
-        } else {
-            val head = if (machines.size == 1) tr("1 environment") else tr("{n} environments", "n" to machines.size)
-            val online2 = if (machines.isNotEmpty()) " · " + tr("{n} online", "n" to online) else ""
-            val you = if (node?.kind == EnvMap.Kind.CLIENT) " · " + tr("You use Taskdesk on this device; it reaches {hub} over {route}.", "hub" to (graph.nodes.getOrNull(1)?.name ?: ""), "route" to (graph.edges.firstOrNull()?.label ?: "")) else ""
-            Text(head + online2 + you, style = MaterialTheme.typography.bodySmall, color = p.inkMuted)
+        if (!inMap) (device.ssh ?: device.host)?.let {
+            Text(it, color = p.inkFaint, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

@@ -278,12 +278,12 @@ class Api(private val pairing: Pairing) {
     suspend fun care(): CareStatus = json.decodeFromString(CareStatus.serializer(), send("/api/care"))
     suspend fun setCare(body: Map<String, Any?>): CareStatus = json.decodeFromString(CareStatus.serializer(), send("/api/care/settings", "POST", body))
 
-    // Settings › Updates and system: the version (both modes) and, on a server, its updates (routes/update.ts).
+    // Settings › Maintenance: the version (both modes) and, on a server, its updates (routes/update.ts).
     suspend fun version(): VersionInfo = json.decodeFromString(VersionInfo.serializer(), send("/api/version"))
     suspend fun serverUpdate(): ServerUpdate = json.decodeFromString(ServerUpdate.serializer(), send("/api/server-update"))
     /** One track: does this app's build (versionCode) belong on the server's channel (server/track.ts)? */
     suspend fun track(build: Long, version: String? = null): TrackReport {
-        // The server's Versions list (Settings › Updates and system on the web, server/devices.ts): this phone's version and model.
+        // The server's Versions list (Settings › Maintenance on the web, server/devices.ts): this phone's version and model.
         val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
         val model = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL).filter { !it.isNullOrBlank() }.distinct().joinToString(" ").ifBlank { "Android phone" }
         val more = (if (version.isNullOrBlank()) "" else "&version=${enc(version)}") + "&device=${enc("android-" + model.lowercase())}&name=${enc(model)}"
@@ -297,6 +297,11 @@ class Api(private val pairing: Pairing) {
     /** `kind`: "desktop" (a code to paste into the desktop app) or "phone" (a QR code another phone app scans). */
     suspend fun meshJoin(kind: String): MeshJoin = json.decodeFromString(MeshJoin.serializer(), send("/api/mesh/join", "POST", mapOf("kind" to kind)))
     suspend fun meshRemove(id: String) { send("/api/mesh/devices/$id", "DELETE") }
+    /** Add a phone while the Taskdesk network is off: the person's own pairing link (only theirs; the server refuses agents). */
+    suspend fun mobilePair(): MobilePair = json.decodeFromString(MobilePair.serializer(), send("/api/mobile/pair"))
+    /** Settings › Environments › Load: `computer` for the paired computer's history. */
+    suspend fun loadHistory(days: Int, computer: Boolean): LoadHistory =
+        json.decodeFromString(LoadHistory.serializer(), send("/api/system/history?days=$days" + if (computer) "&machine=computer" else ""))
 
     /** A reply: `continue` lets the agent go on (the task goes back to Working). `askId`: the card it answers.
      *  `voice`: a recording from `voice()`; `text` is then only the typed part (may be empty). */
@@ -333,8 +338,15 @@ class Api(private val pairing: Pairing) {
     suspend fun setProviderKey(id: String, value: String): ProviderUsage =
         json.decodeFromString(ProviderUsage.serializer(), sendRaw("/api/providers/${enc(id)}/key", "POST", encode(mapOf("value" to value)).toString().toRequestBody(JSON_TYPE), slow = true))
     private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
-    /** Settings › Usage and costs of the web (read only); slow client: the server asks the vendors for the plans first. */
-    suspend fun usage(days: Int): UsageSummary = json.decodeFromString(UsageSummary.serializer(), sendRaw("/api/usage?days=$days", "GET", null, slow = true))
+    /** Settings › AI cost of the web (read only); slow client: the server asks the vendors for the plans first. */
+    suspend fun usage(days: Int, month: String? = null, waitPlans: Boolean = false): UsageSummary {
+        val period = if (month == null) "days=$days" else "month=$month"
+        val path = "/api/usage?$period&report=1" + if (waitPlans) "&waitPlans=1" else ""
+        return json.decodeFromString(UsageSummary.serializer(), sendRaw(path, "GET", null, slow = waitPlans))
+    }
+    /** Settings › AI cost › By provider › Pick plan: a Claude account's plan (null: unknown again). Admins, or the
+     *  single person outside a shared server (the route checks). */
+    suspend fun setUsagePlan(account: String, plan: String?) { send("/api/usage/plan", "POST", mapOf("account" to account, "plan" to plan)) }
     suspend fun bots(): List<BotStats> = json.decodeFromString(ListSerializer(BotStats.serializer()), send("/api/bots"))
 
     suspend fun todos(): TodosPage = json.decodeFromString(TodosPage.serializer(), send("/api/todos"))
@@ -358,6 +370,10 @@ class Api(private val pairing: Pairing) {
         json.decodeFromString(Issue.serializer(), send("/api/issues/" + java.net.URLEncoder.encode(key, "UTF-8"), "POST", body))
 
     suspend fun setWorkingChip(on: Boolean): Boolean = json.decodeFromString(Switch.serializer(), send("/api/settings/working-chip", "POST", mapOf("on" to on))).on
+    /** clipboard_set (server/clipboard.ts): the newest clip no device copied yet, one clip by id, and "copied". */
+    suspend fun clipboardPending(): Clip? = json.decodeFromString(ClipOne.serializer(), send("/api/clipboard")).clip
+    suspend fun clipboard(id: String): Clip? = json.decodeFromString(ClipOne.serializer(), send("/api/clipboard/" + java.net.URLEncoder.encode(id, "UTF-8"))).clip
+    suspend fun clipboardCopied(id: String) { send("/api/clipboard/" + java.net.URLEncoder.encode(id, "UTF-8") + "/copied", "POST", mapOf("on" to "android")) }
     suspend fun setVoice(on: Boolean): Boolean = json.decodeFromString(Switch.serializer(), send("/api/settings/voice", "POST", mapOf("on" to on))).on
     /** The UI language, the person's own setting on the server (settings.ts), the same one the web uses. */
     /** Settings › Profile › Your name (POST /api/settings/name {name}): what agents call the person; the saved name back. */
@@ -371,7 +387,7 @@ class Api(private val pairing: Pairing) {
     /** Settings › Profile › Profile picture (a shared server only): what is set; an upload is a data URL, `{mode: "sso"}` the sign-in account's. */
     suspend fun profilePicture(): ProfilePicture = json.decodeFromString(ProfilePicture.serializer(), send("/api/profile-picture"))
     suspend fun setProfilePicture(body: Map<String, Any?>): ProfilePicture = json.decodeFromString(ProfilePicture.serializer(), send("/api/profile-picture", "POST", body))
-    /** Settings › Dictation: the person's languages, words and snippets (GET /api/speech/prefs), saved with POST /api/speech/prefs. */
+    /** Settings › Voice: the person's languages, words and snippets (GET /api/speech/prefs), saved with POST /api/speech/prefs. */
     suspend fun speech(): SpeechState = json.decodeFromString(SpeechState.serializer(), send("/api/speech/prefs"))
     suspend fun saveSpeech(patch: Map<String, Any?>): SpeechPrefs = json.decodeFromString(SpeechSaved.serializer(), send("/api/speech/prefs", "POST", patch)).prefs
     suspend fun setLanguage(code: String) { send("/api/settings/language", "POST", mapOf("language" to code)) }
@@ -383,6 +399,9 @@ class Api(private val pairing: Pairing) {
     /** The report exactly as it would leave, as JSON text (`report` of the answer). */
     suspend fun bugPreview(body: Map<String, Any?>): JsonElement =
         json.parseToJsonElement(sendRaw("/api/bug-reports/preview", "POST", encode(body).toString().toRequestBody(JSON_TYPE), slow = true)).jsonObject["report"] ?: JsonObject(emptyMap())
+    /** The report as a GitHub issue (`issue` of the preview answer: title, body, prefilled url), for the fallback. */
+    suspend fun bugIssue(body: Map<String, Any?>): JsonObject =
+        json.parseToJsonElement(sendRaw("/api/bug-reports/preview", "POST", encode(body).toString().toRequestBody(JSON_TYPE), slow = true)).jsonObject["issue"]?.jsonObject ?: JsonObject(emptyMap())
     suspend fun sendBugReport(body: Map<String, Any?>): BugSent =
         json.decodeFromString(BugSent.serializer(), sendRaw("/api/bug-reports", "POST", encode(body).toString().toRequestBody(JSON_TYPE), slow = true))
     /** "Take it to GitHub": a new task opens the issue (and the fix); the answer's new task id. */
@@ -413,6 +432,20 @@ class Api(private val pairing: Pairing) {
      *  unarchive, remind, unremind, stop, resume, rename, priority, card-command, bot, take-bot. The answer's JSON text. */
     suspend fun action(id: String, name: String, body: Map<String, Any?> = emptyMap()): String =
         send("/api/tasks/$id/$name", "POST", body)
+
+    /** The task's dev servers (GET /api/tasks/<id>/devservers, server/devservers.ts, docs/devservers.md): the Previews
+     *  list's Dev servers section. Only the task's owner may run them (routes/devservers.ts). */
+    suspend fun devServers(id: String): DevServerList =
+        json.decodeFromString(DevServerList.serializer(), send("/api/tasks/${enc(id)}/devservers"))
+
+    /** Start, restart or stop a dev server (POST …/devservers/<name>/start|restart|stop). Start and restart wait until
+     *  its port answers, up to about 60 s on the server: the slow client. */
+    suspend fun devServer(id: String, name: String, action: String): DevServerResult {
+        val path = "/api/tasks/${enc(id)}/devservers/${enc(name)}/$action"
+        val text = "{}"
+        val answer = sendRaw(path, "POST", text.toRequestBody(JSON_TYPE), slow = true, key = SendKeys.key("POST", path, text), keyBody = text)
+        return runCatching { json.decodeFromString(DevServerResult.serializer(), answer) }.getOrDefault(DevServerResult(ok = true))
+    }
 
     /** `model`: a model of `provider`, or "auto" (Automatic); null: the person's default. `voice`: a recording as the task.
      *  `id`: picked by the app, so the task shows before Taskdesk answers (the same id again is the same request).

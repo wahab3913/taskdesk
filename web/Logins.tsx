@@ -1,22 +1,23 @@
-// ⇧L (multiplayer): Connectors, my logins on the server, from any device, listed by state (Direction 1 of
+// ⇧M (multiplayer): Connectors, my logins on the server, from any device, listed by state (Direction 1 of
 // Settings › Passwords and keys and Secrets): what needs me on top, then every connector that works, by name; each row names its
-// access (a sign-in, or the key it uses as a link to Settings › Keys with that key's level) and its level, the same
+// access (a sign-in, or the key it uses as a link to Settings › Passwords and keys › Keys with that key's level) and its level, the same
 // three as passwords and secrets (Fills at once, Asks you, Never for agents; server/logins.ts `levelOf` says which it can
 // have). A Google or Microsoft account whose sign-in stays on the phone is a connector like the others at "Asks you"
 // (code name protected, server/vault.ts). A login that broke shows the service's reason; "Sign in again" opens
 // the provider's sign-in, which comes back to /oauth/cb/… and then to /?connectorLogin=…; a missing key is added right in
-// the row (Add key). Keys themselves live on Settings › Keys (docs/secrets.md). Also search and add a connector (/),
+// the row (Add key). Keys themselves live on Settings › Passwords and keys › Keys (docs/secrets.md). Also search and add a connector (/),
 // remove one (× twice).
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ConnectorLevel, type KitSearchHit, type LoginConnector, type LoginGroup, type LoginSecret, type LoginsPage } from './api.ts';
 import { ago } from './md.tsx';
+import { parseDay } from './calendar.ts';
 import { I } from './icons.tsx';
 import { CloseButton, Surface, keyAway } from './surface.tsx';
 import { RowMenu, rowMenuOpen, type Item } from './RowMenu.tsx';
 import { ConnectorCatalog, ConnectorLogo, type KeyAsk, type RowNote } from './ConnectorCatalog.tsx';
 import { CATALOG, byAgent, connectedAs, entryOf, newName as addedName, type CatalogEntry } from './connectorCatalog.ts';
 import { isTyping, inOverlay } from './typing.ts';
-import { Notice, Dot, Badge, Button, IconButton, Kbd, Segmented, SkeletonRows } from "./ui.tsx";
+import { Notice, Dot, Badge, Button, IconButton, Kbd, Segmented, Shimmer, SkeletonRows } from "./ui.tsx";
 import { Input } from "./components/ui/input.tsx";
 import { t, uiLocale, useT } from './i18n.ts';
 import { SecretLink, openPasswords } from './secretlink.tsx';
@@ -37,7 +38,7 @@ const GROUPS: { id: LoginGroup; title: string; about: string }[] = [
 /** How a connector gets in, in the row (Settings › Connectors lists by state; the access names the way in). */
 const ACCESS: Record<LoginGroup, string> = { login: 'Sign-in', key: 'Key', account: 'Account sign-in', protected: 'Sign-in on your phone', server: 'No sign-in' }; // i18n-ignore: translated at render
 const LEVEL_TEXT: Record<string, string> = { free: 'Fills at once', approval: 'Asks you', never: 'Never for agents' }; // i18n-ignore: translated at render
-/** A connector's levels, named and explained as on Settings › Keys. */
+/** A connector's levels, named and explained as on Settings › Passwords and keys › Keys. */
 const LEVELS: { value: ConnectorLevel; label: string; tip: string }[] = [
   { value: 'free', label: 'Fills at once', tip: 'Your agents use it without asking you' }, // i18n-ignore
   { value: 'approval', label: 'Asks you', tip: 'Each task asks you first, on your phone (face or fingerprint)' }, // i18n-ignore
@@ -78,7 +79,8 @@ function subOf(c: LoginConnector, secrets: LoginSecret[]): string {
   // A phone-held account (until the date in its error, server/vault.ts PHONE_ACCOUNTS_UNTIL): it still works.
   if (groupOf(c) === 'protected') {
     const until = c.error?.match(/\d{4}-\d{2}-\d{2}/)?.[0];
-    const works = until ? t('works on your phone until {date}', { date: new Date(until).toLocaleDateString(uiLocale(), { day: 'numeric', month: 'short', year: 'numeric' }) }) : '';
+    // The day as that calendar day here (parseDay), not midnight UTC, which reads as the day before west of UTC.
+    const works = until ? t('works on your phone until {date}', { date: (parseDay(until) ?? new Date(until)).toLocaleDateString(uiLocale(), { day: 'numeric', month: 'short', year: 'numeric' }) }) : '';
     return [c.email, works].filter(Boolean).join(' · ') || t('sign-in on your phone');
   }
   // Sealed to devices of which none is linked now (server/connseal.ts): only a new sign-in helps.
@@ -237,15 +239,20 @@ export function Logins({
     }
   };
   // The catalog's search box: Enter searches every connector, or adds a pasted URL.
+  // Only the newest search shows: an older one that answers later (a slow registry) never replaces it, and results
+  // closed (or a connector added) do not come back.
+  const searchSeq = useRef(0);
+  const closeHits = () => (searchSeq.current++, setHits(null));
   const searchAll = (text: string) => {
     setQ(text);
     if (/^https?:\/\//i.test(text)) return void add(text);
-    void run('search', () => api.kitSearch(text).then((r) => setHits(r.results)));
+    const n = ++searchSeq.current;
+    void run('search', () => api.kitSearch(text).then((r) => void (n === searchSeq.current && setHits(r.results))));
   };
   const add = (input: string) =>
     run(`add:${input}`, async () => {
       await api.kitAdd(input);
-      setHits(null);
+      closeHits();
       setQ('');
       setData(await api.logins());
       setNote({ ok: true, text: tr('Added. Your sessions get it from their next turn; a key or sign-in it needs shows in its row.') });
@@ -512,7 +519,7 @@ export function Logins({
   const brokenNames = new Set((data?.broken ?? []).filter((b) => b.kind === 'connector').map((b) => b.name));
   const needsRows = (data?.connectors ?? []).filter((c) => brokenNames.has(c.name) || (c.keys ?? []).some((k) => brokenSecrets.has(k)));
   const needsYou = new Set(needsRows.map((c) => c.name));
-  // A failed key no connector uses needs you on Settings › Keys, not here (docs/secrets.md).
+  // A failed key no connector uses needs you on Settings › Passwords and keys › Keys, not here (docs/secrets.md).
   const keyForm = (s: LoginSecret) => (
     <div className="mrow-form team-keyform">
       <Input
@@ -655,7 +662,7 @@ export function Logins({
         <div className="mgroup">
           <div className="mgroup-head logins-found">
             <span>{tr('Found for “{q}”', { q: q.trim() })}</span>
-            <IconButton size="sm" tip={tr('Close · esc')} label={tr('Close the results')} onClick={() => setHits(null)}>
+            <IconButton size="sm" tip={tr('Close · esc')} label={tr('Close the results')} onClick={closeHits}>
               <I.close />
             </IconButton>
           </div>
@@ -686,7 +693,7 @@ export function Logins({
           {tr('Sign-ins come back to {url}, and nothing outside the server has reached it yet. If a sign-in ends on a page that does not load, open its port in the firewall in front of the server.', { url: data.signinAddress.url })}
         </Notice>
       )}
-      {busy === 'search' && <div className="mrow muted">{tr('Searching all connectors…')}</div>}
+      {busy === 'search' && <div className="mrow muted"><Shimmer>{tr('Searching all connectors…')}</Shimmer></div>}
       {data?.available && needsRows.length > 0 && (
         <div className="mgroup logins-needs" aria-label={tr('Needs you')}>
           <div className="mgroup-head" data-tip={tr("What does not work now: the sidebar's “A connector needs you” means these")}>
@@ -730,7 +737,7 @@ export function Logins({
             <div className="mrow">
               <div className="mrow-main">
                 <span className="mrow-name">{tr('Keys and tokens')}</span>
-                <span className="mrow-usage logins-desc" title={tr('Every key, also the ones agents use in scripts, is on Settings › Keys: its level, what uses it, its check.')}>{tr('Every key, with its level and what uses it')}</span>
+                <span className="mrow-usage logins-desc" title={tr('Every key, also the ones agents use in scripts, is on Settings › Passwords and keys › Keys: its level, what uses it, its check.')}>{tr('Every key, with its level and what uses it')}</span>
                 <span className="mrow-fill" />
                 <SecretLink label={tr('Open Keys')} />
               </div>

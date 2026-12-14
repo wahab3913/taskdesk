@@ -42,7 +42,7 @@ function Chips({ all, on, onToggle }: { all: ConnectorSettings['servers']; on: s
 
 const toggle = (list: string[], name: string) => (list.includes(name) ? list.filter((n) => n !== name) : [...list, name]);
 
-/** Server mode: connectors that need a browser sign-in. The Connectors page (⇧L) signs in with one click; else
+/** Server mode: connectors that need a browser sign-in. The Connectors page (⇧M) signs in with one click; else
  * `taskdesk login <name>` runs in a terminal on the server, the browser (on the person's computer or phone) ends on a
  * localhost page that does not load there, and its address finishes the sign-in here. */
 function ServerSignIn({ onTerminal }: { onTerminal: (terminalId: string, label: string) => void }) {
@@ -51,6 +51,7 @@ function ServerSignIn({ onTerminal }: { onTerminal: (terminalId: string, label: 
   const [url, setUrl] = useState('');
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [opening, setOpening] = useState(false);
   const finish = () => {
     if (!url.trim() || busy) return;
     setBusy(true);
@@ -70,13 +71,26 @@ function ServerSignIn({ onTerminal }: { onTerminal: (terminalId: string, label: 
       </div>
       {isMultiplayer() && (
         <p className="acct-note">
-          {tn('Easiest: the Connectors page ({key}), then Sign in or Sign in again on the connector. Or in a terminal:', { key: <Kbd>⇧L</Kbd> })}
+          {tn('Easiest: the Connectors page ({key}), then Sign in or Sign in again on the connector. Or in a terminal:', { key: <Kbd>⇧M</Kbd> })}
         </p>
       )}
       <ol className="mcp-steps">
         <li>
           <span className="mcp-step-row">
-            <Button size="sm" className="mcp-open" onClick={() => api.openTerminal('~').then((r) => onTerminal(r.terminalId, tr('taskdesk login <name>. Keep it open; ⇧M again to paste the address')))}>
+            <Button
+              size="sm"
+              className="mcp-open"
+              busy={opening}
+              onClick={() => {
+                // Starting a terminal on the server takes a moment: the button shimmers until it opens; a failure shows.
+                setOpening(true);
+                api
+                  .openTerminal('~')
+                  .then((r) => onTerminal(r.terminalId, tr('taskdesk login <name>. Keep it open; ⇧M again to paste the address')))
+                  .catch((e) => setNote({ ok: false, text: (e as Error).message }))
+                  .finally(() => setOpening(false));
+              }}
+            >
               <I.terminal /> {tr('Open a terminal on this server')}
             </Button>
             <span>
