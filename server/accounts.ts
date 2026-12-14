@@ -684,6 +684,8 @@ export function placeClaudeToken(): Promise<string | null> {
 }
 
 let ghCache: { at: number; token: string | null } | null = null;
+/** After a GitHub sign-in or sign-out: new sessions read gh's token again instead of a copy from before. */
+export const forgetGhToken = () => void (ghCache = null);
 /** The GitHub CLI login of this Mac (null without one). */
 export function placeGhToken(): string | null {
   if (ghCache && Date.now() - ghCache.at < 10 * 60_000) return ghCache.token;
@@ -926,7 +928,7 @@ async function fullLoginFor(a: RegAccount, person: string): Promise<{ accountId:
   } catch (e) {
     console.error(`taskdesk: could not renew the full login of account ${a.id} (${(e as Error).message})`);
     if ((e as { grant?: boolean }).grant) {
-      mpTokenRejected(a.id, person);
+      mpTokenRejected(a.id, person, true);
       const next = accountFor(person);
       return next ? loginFor(person, { accountPin: next.id }) : null;
     }
@@ -1033,11 +1035,11 @@ function rejected(a: { id: string; email: string; owner: string }, person: strin
   }
 }
 
-function mpTokenRejected(account: string, person: string | null): null {
+function mpTokenRejected(account: string, person: string | null, confirmed = false): null {
   const r = registry();
   const a = r.accounts.find((x) => x.id === account);
   if (!a || a.rejected) return null;
-  if (a.full && !renewInstead(a.id, person)) return null;
+  if (a.full && !confirmed && !renewInstead(a.id, person)) return null;
   regMarkRejected(r, account);
   regSave();
   rejected(a, person);
@@ -1084,7 +1086,7 @@ function renewInstead(id: string, person: string | null): boolean {
     (e) => {
       renewFailed.set(id, Date.now());
       console.error(`taskdesk: could not renew the full login of account ${id} (${(e as Error).message})`);
-      if ((e as { grant?: boolean }).grant) mpTokenRejected(id, person);
+      if ((e as { grant?: boolean }).grant) mpTokenRejected(id, person, true);
     },
   );
   return false;
@@ -1215,11 +1217,13 @@ async function checkAccount(a: RegAccount): Promise<CheckResult> {
 async function checkAccounts(r: Registry, force = false): Promise<Set<string>> {
   const now = Date.now();
   const checked = new Set<string>();
-  const results = await Promise.all(r.accounts.map((a) => (force ? !!tokenOf(a) : dueForCheck(a, now)) ? checkAccount(a) : null));
+  const snap = [...r.accounts];
+  const results = await Promise.all(snap.map((a) => (force ? !!tokenOf(a) : dueForCheck(a, now)) ? checkAccount(a) : null));
+  const live = new Set(registry().accounts);
   let changed = false;
-  r.accounts.forEach((a, i) => {
+  snap.forEach((a, i) => {
     const res = results[i];
-    if (!res) return;
+    if (!res || !live.has(a)) return;
     if (res.kind === 'unknown') return void mpUsageFailed.set(a.id, now);
     mpUsageFailed.delete(a.id);
     const had = !!a.problem;

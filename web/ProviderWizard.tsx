@@ -2,7 +2,7 @@
 // main kinds, the ACP agents behind "Show more", a search) → Name → Settings (per kind, providerwizard.ts) → Sign in
 // (every way the provider signs in, server/loginmethods.ts: a link from a sign-in command with Copy link and a code
 // field, a one-time code, the app terminal, or a key field that goes to the key store). The status line follows the
-// provider's live status. Opened from Settings › AI models (A), the model picker's + and ⌘K "Add a provider…".
+// provider's live status. Opened from Settings › AI providers (A), the model picker's + and ⌘K "Add a provider…".
 // Installing an agent is never done from here: an admin gets the exact pinned install command to run.
 import { ariaKeys } from './keys.ts';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -263,7 +263,6 @@ export function ProviderWizard({ initialKind, existing, onClose, onAdded }: { in
                   <span className="wiz-card-name">{tr(e.label)}</span>
                   {i < 9 && <Kbd hint>{i + 1}</Kbd>}
                 </span>
-                <span className="wiz-card-hint">{serverText(e.hint)}</span>
                 {(added(e) || e.installed === false) && (
                   <span className="wiz-card-badges">
                     {added(e) && <Badge tone="ok">{tr('Added')}</Badge>}
@@ -550,7 +549,7 @@ function SignInStep({
           <Logo kind={logoKey({ kind: entry.kind, agent: entry.agent })} size={20} />
           <span className="wiz-entry-name">{status?.name ?? tr(entry.label)}</span>
           {verifying ? (
-            <Badge>{tr('Checking…')}</Badge>
+            <Badge><Shimmer>{tr('Checking…')}</Shimmer></Badge>
           ) : status ? (
             <Badge tone={ready ? 'ok' : 'warn'}>{ready ? tr('Ready') : tr('Not ready')}</Badge>
           ) : null}

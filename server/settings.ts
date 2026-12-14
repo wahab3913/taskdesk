@@ -57,11 +57,13 @@ export type McpSettings = { rules: McpRule[]; default: string[] | null };
  *  Each person's own; their agents may change it (POST /api/settings `{ doneWindow }`). */
 /** voice: voice input in the apps: the mic and ⌃⌥R (voice messages), hold fn in the Mac app (dictation), the iPhone's mic.
  *  Off for a person who dictates with another tool (e.g. macOS dictation). Each person's own, on by default. */
+/** clipboard: agents may put text into the person's clipboard (clipboard_set, clipboard.ts). Each person's own, on by
+ *  default; only the person changes it (POST /api/settings/clipboard), never an agent. */
 /** bugOffers: Taskdesk offers to send a bug report to the Taskdesk team when it hits an error (bugreport.ts). Each person's
  *  own, on by default; the card's "Never ask" and ⌘K turn it off. Manual reports always work. */
 /** careRepair: the first failure of a scheduled job starts a repair turn in its task at once (care.ts). Each person's
  *  own, on by default. careReports: failures whose cause is in Taskdesk go upstream as a GitHub issue (`issue`,
- *  default), also with a fix PR (`issue+pr`), or not (`off`) (care.ts, docs/care.md). Each person's own. */
+ *  default), or off (`off`) (care.ts, docs/care.md). Each person's own. */
 export type GithubStar = 'dismissed' | 'starred' | null;
 /** timeZone: the person's current time zone ("America/Los_Angeles"), as their app reports it on start (web/App.tsx):
  *  scheduled jobs without a zone of their own run on its wall clock (cronzone.ts, #1170). null: not known yet (the server's). */
@@ -86,7 +88,7 @@ export const memoryModeOf = (v: unknown): MemoryMode => (v === 'native' || v ===
 /** namesInAppLanguage: new tasks are named in the app's language (`language`), not in the language the task is written
  *  in (firsttitle.ts, summarize in runner.ts). Each person's own, off by default. */
 /** fullContext: the person's tasks keep Claude's whole 1M context window (compact only near it) instead of compacting
- *  at 400k (Settings › Tasks and replies › Compact at). A task's own window (⇧K, Task.contextWindow) wins. */
+ *  at 400k (Settings › AI providers › Advanced). A task's own window (⇧K, Task.contextWindow) wins. */
 /** language: the web and desktop UI language (web/i18n.ts). Each person's own; default English. */
 export type Language = 'en' | 'de';
 export const languageOf = (v: unknown): Language => (v === 'de' ? 'de' : 'en');
@@ -96,6 +98,17 @@ export const languageOf = (v: unknown): Language => (v === 'de' ? 'de' : 'en');
 
 /** A model the person starred in the model picker (provider id + model id), in their order. */
 export type Favorite = { provider: string; model: string };
+/** The person's own keys (Settings › Keybindings, web/keymap.ts): action id → key text, "" for no key. Keeps
+ *  well-formed entries only: at most 400, ids like "task.archive", keys of at most 40 characters. */
+export function keybindingsOf(v: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+  for (const [id, keys] of Object.entries(v as Record<string, unknown>).slice(0, 400)) {
+    if (/^[a-z][a-z0-9-]*\.[a-z0-9-]+$/.test(id) && id.length <= 60 && typeof keys === 'string' && keys.length <= 40) out[id] = keys;
+  }
+  return out;
+}
+
 /** Keeps well-formed favorites: at most 50, ids of at most 200 characters, no duplicates. */
 export function favoritesOf(v: unknown): Favorite[] {
   const out: Favorite[] = [];
@@ -112,7 +125,7 @@ export function favoritesOf(v: unknown): Favorite[] {
   return out;
 }
 
-export type Settings = { providerAccountOrder?: Record<string, string[]>; providerEmails?: Record<string, string>; name: string; onboardedAt: number | null; use: { provider: string; model: string } | null; mcp: McpSettings; keepAwake: boolean; awakeServer: boolean; awakeComputerUse: boolean; place: string | null; onlyMine: boolean; macAuto: boolean; defaultFolder: string | null; sameTask: boolean; quietFyi: boolean; workingChip: boolean; bringToFront: boolean; routeMode: RouteMode; bots: boolean; githubStar: GithubStar; appsBoxClosed: boolean; voice: boolean; bugOffers: boolean; useMac: UseMac; macTasks: number | null; captchaOnComputer: boolean; memory: MemoryMode; careRepair: boolean; careReports: CareReports; language: Language; namesInAppLanguage: boolean; fullContext: boolean; sidebar: Sidebar; features: FeatureSettings; gitSeen: boolean; smartOrder: boolean; fallback: FallbackSettings; favorites: Favorite[]; timeZone: string | null; doneWindow: DoneWindow };
+export type Settings = { providerAccountOrder?: Record<string, string[]>; providerEmails?: Record<string, string>; name: string; onboardedAt: number | null; use: { provider: string; model: string } | null; mcp: McpSettings; keepAwake: boolean; awakeServer: boolean; awakeComputerUse: boolean; place: string | null; onlyMine: boolean; macAuto: boolean; defaultFolder: string | null; sameTask: boolean; quietFyi: boolean; workingChip: boolean; bringToFront: boolean; routeMode: RouteMode; bots: boolean; githubStar: GithubStar; appsBoxClosed: boolean; voice: boolean; clipboard: boolean; bugOffers: boolean; useMac: UseMac; macTasks: number | null; captchaOnComputer: boolean; memory: MemoryMode; careRepair: boolean; careReports: CareReports; language: Language; namesInAppLanguage: boolean; fullContext: boolean; sidebar: Sidebar; features: FeatureSettings; gitSeen: boolean; smartOrder: boolean; fallback: FallbackSettings; favorites: Favorite[]; timeZone: string | null; doneWindow: DoneWindow; keybindings: Record<string, string> };
 
 const FILE = path.join(DATA_DIR, 'settings.json');
 
@@ -186,7 +199,7 @@ export function getSettings(person: string | null = currentPerson()): Settings {
     const dev = tourDeveloper(loadTour(person));
     if (dev !== undefined) features.developer = dev;
   }
-  const s: Settings = { providerAccountOrder: saved.providerAccountOrder, providerEmails: saved.providerEmails, name, onboardedAt: saved.onboardedAt ?? null, use: saved.use ?? null, mcp: cleanMcp(saved.mcp), keepAwake: saved.keepAwake !== false, awakeServer: saved.awakeServer !== false, awakeComputerUse: saved.awakeComputerUse !== false, place: typeof saved.place === 'string' && saved.place !== 'mac' ? saved.place : null, onlyMine: saved.onlyMine === true, macAuto: saved.macAuto === true, defaultFolder: typeof saved.defaultFolder === 'string' && saved.defaultFolder.trim() ? saved.defaultFolder.trim() : null, sameTask: saved.sameTask === true, quietFyi: saved.quietFyi !== false, workingChip: saved.workingChip === true, bringToFront: saved.bringToFront === true, routeMode: routeModeOf(saved.routeMode), bots: saved.bots !== false, githubStar: saved.githubStar === 'dismissed' || saved.githubStar === 'starred' ? saved.githubStar : null, appsBoxClosed: saved.appsBoxClosed === true, voice: saved.voice !== false, bugOffers: saved.bugOffers !== false, useMac: useMacOf(saved.useMac), macTasks: macTasksOf(saved.macTasks), captchaOnComputer: saved.captchaOnComputer !== false, memory: memoryModeOf(saved.memory), careRepair: saved.careRepair !== false, careReports: careReportsOf(saved.careReports), language: languageOf(saved.language), namesInAppLanguage: saved.namesInAppLanguage === true, fullContext: saved.fullContext === true, sidebar: sidebarOf(saved.sidebar), features, gitSeen: saved.gitSeen === true, smartOrder: saved.smartOrder === true, fallback: fallbackOf(saved.fallback), favorites: favoritesOf(saved.favorites), timeZone: typeof saved.timeZone === 'string' && saved.timeZone ? saved.timeZone : null, doneWindow: doneWindowOf(saved.doneWindow) };
+  const s: Settings = { providerAccountOrder: saved.providerAccountOrder, providerEmails: saved.providerEmails, name, onboardedAt: saved.onboardedAt ?? null, use: saved.use ?? null, mcp: cleanMcp(saved.mcp), keepAwake: saved.keepAwake !== false, awakeServer: saved.awakeServer !== false, awakeComputerUse: saved.awakeComputerUse !== false, place: typeof saved.place === 'string' && saved.place !== 'mac' ? saved.place : null, onlyMine: saved.onlyMine === true, macAuto: saved.macAuto === true, defaultFolder: typeof saved.defaultFolder === 'string' && saved.defaultFolder.trim() ? saved.defaultFolder.trim() : null, sameTask: saved.sameTask === true, quietFyi: saved.quietFyi !== false, workingChip: saved.workingChip === true, bringToFront: saved.bringToFront === true, routeMode: routeModeOf(saved.routeMode), bots: saved.bots !== false, githubStar: saved.githubStar === 'dismissed' || saved.githubStar === 'starred' ? saved.githubStar : null, appsBoxClosed: saved.appsBoxClosed === true, voice: saved.voice !== false, clipboard: saved.clipboard !== false, bugOffers: saved.bugOffers !== false, useMac: useMacOf(saved.useMac), macTasks: macTasksOf(saved.macTasks), captchaOnComputer: saved.captchaOnComputer !== false, memory: memoryModeOf(saved.memory), careRepair: saved.careRepair !== false, careReports: careReportsOf(saved.careReports), language: languageOf(saved.language), namesInAppLanguage: saved.namesInAppLanguage === true, fullContext: saved.fullContext === true, sidebar: sidebarOf(saved.sidebar), features, gitSeen: saved.gitSeen === true, smartOrder: saved.smartOrder === true, fallback: fallbackOf(saved.fallback), favorites: favoritesOf(saved.favorites), timeZone: typeof saved.timeZone === 'string' && saved.timeZone ? saved.timeZone : null, doneWindow: doneWindowOf(saved.doneWindow), keybindings: keybindingsOf(saved.keybindings) };
   cache.set(key, s);
   return s;
 }
@@ -224,7 +237,7 @@ export function saveSettings(patch: Partial<Settings>, person: string | null = c
 }
 
 /**
- * The person changes their own name (the welcome tour, Settings › Updates and system, the move from their computer). On a shared
+ * The person changes their own name (the welcome tour, Settings › Profile, the move from their computer). On a shared
  * server the name lives in people.json (people.ts `renamePerson`), else in settings.json. Null: not a usable name.
  * (It used to save into settings.json on a shared server too, where people.json's name always won: the change was lost.)
  */
@@ -252,7 +265,7 @@ export function adoptSettings(patch: Record<string, unknown>, person: string | n
 export const userName = (person: string | null = currentPerson()) => getSettings(person).name;
 
 /** Bots for this person: the server's flag (`TASKDESK_BOTS`, botsOn) and their own "Show Bots" setting (on by default). */
-export const botsShown = (person: string | null): boolean => botsOn(person) && getSettings().bots !== false;
+export const botsShown = (person: string | null): boolean => botsOn(person) && getSettings(person).bots !== false;
 
 /** A task of the person runs in a git folder: Developer shows by itself from now on (web/features.ts). Saved once. */
 export function noteGitFolder(person: string | null | undefined): void {

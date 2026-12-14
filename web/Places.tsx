@@ -102,9 +102,16 @@ export function PlacePicker({ places, current, onPick, onClose }: { places: Plac
  * ⇧P: where this task runs (with a task), or the places and the default for new tasks (without one).
  * Also adds and removes places.
  */
-export function PlacesDialog({ task, onClose, onDone, title, startAdding = false }: { task?: Task | null; onClose: () => void; onDone: (message: string) => void; /** the heading on Settings › Environments (its Map/List switch) */ title?: ReactNode; /** open with the form to add one (Add environment on the map) */ startAdding?: boolean }) {
+export function PlacesDialog({ task, onClose, onDone, title, startAdding = false }: { task?: Task | null; onClose: () => void; onDone: (message: string) => void; /** the heading on Settings › Environments */ title?: ReactNode; /** open with the form to add one */ startAdding?: boolean }) {
   const tr = useT();
-  const { places: all, reload, setPlaces } = usePlaces();
+  const { places: all, reload: load, setPlaces } = usePlaces();
+  // Refresh (R) checks every place again, which takes a moment: the button shimmers until the list is back.
+  const [checking, setChecking] = useState(false);
+  const reload = (fresh = false) => {
+    if (!fresh) return load();
+    setChecking(true);
+    return load(true).finally(() => setChecking(false));
+  };
   // A task runs on one place; Auto is for new tasks only.
   const places = task && all ? all.filter((p) => p.id !== AUTO) : all;
   // Settings (no task): the server, then My devices: the Taskdesk network's devices and the computers and SSH machines that run
@@ -241,12 +248,12 @@ export function PlacesDialog({ task, onClose, onDone, title, startAdding = false
         <div className="mpage-head">
           <h2>{task ? tr('Where this task runs') : (title ?? tr('Where agents run'))}</h2>
           <span className="mrow-fill" />
-          <Button variant="ghost" size="sm" onClick={() => void reload(true)} tip={tr("Check the places again · R")}>
+          <Button variant="ghost" size="sm" busy={checking} onClick={() => void reload(true)} tip={tr("Check the places again · R")}>
             <I.refresh /> {tr("Refresh")}
           </Button>
           {admin && !adding && (
             <Button variant="primary" size="sm" onClick={() => setAdding(true)} tip={tr("A machine you reach with SSH (key login), with an AI CLI installed and signed in · A")}>
-              <I.plus /> {tr("Add")}
+              <I.plus /> {task ? tr("Add") : tr("Add environment")}
             </Button>
           )}
         </div>

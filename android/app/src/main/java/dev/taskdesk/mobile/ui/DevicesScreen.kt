@@ -1,8 +1,17 @@
 package dev.taskdesk.mobile.ui
 
-import android.content.Intent
 import android.graphics.Bitmap
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,12 +37,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
@@ -44,47 +47,39 @@ import dev.taskdesk.mobile.api.MeshDevice
 import dev.taskdesk.mobile.api.Me
 import dev.taskdesk.mobile.api.MeshPage
 import dev.taskdesk.mobile.api.Place
-import dev.taskdesk.mobile.DeviceGroups
+import dev.taskdesk.mobile.EnvMap
+import dev.taskdesk.mobile.Pairing
+import dev.taskdesk.mobile.ServerInfo
 import dev.taskdesk.mobile.tr
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.time.Duration
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 
-/**
- * Settings › Environments (the iPhone's DevicesView, the web's Settings › Environments): the server (one per Taskdesk network), then
- * My devices, each machine once: the person's devices on the server's own Taskdesk network (server/mesh.ts, docs/mesh.md; a
- * one-time code to add one, removing one) and the computers and SSH machines that run tasks (an admin adds an SSH machine,
- * removes one and picks the default, as on the web). A computer that is both is one row (DeviceGroups.kt). A computer's code is text
- * to paste into the desktop app, a phone's is a QR code the other phone's app scans. Only the person makes a code.
- */
+/** Settings › Environments, with the same devices in the map and the list, plus Load. */
 @Composable
-fun DevicesScreen(api: Api, me: Me? = null, route: String = "Internet", onBack: () -> Unit) {
+fun DevicesScreen(
+    api: Api, pairing: Pairing, me: Me? = null, windowsOnly: Boolean = false,
+    offline: Boolean = false, onDisconnect: () -> Unit = {}, servers: ServerChoice? = null, onRemove: (String) -> Unit = {},
+    onBack: () -> Unit,
+) {
     val p = LocalPalette.current
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
-    val ctx = LocalContext.current
     var mesh by remember { mutableStateOf<MeshPage?>(null) }
     var places by remember { mutableStateOf<List<Place>?>(null) }
-    var join by remember { mutableStateOf<Join?>(null) }
     var removing by remember { mutableStateOf<MeshDevice?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var copied by remember { mutableStateOf(false) }
     var addingPlace by remember { mutableStateOf(false) }
     var placeName by remember { mutableStateOf("") }
     var placeSsh by remember { mutableStateOf("") }
     var removingPlace by remember { mutableStateOf<Place?>(null) }
-    var checking by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    var fullMap by remember { mutableStateOf(false) }
+    var addMenu by remember { mutableStateOf(false) }
     val admin = me?.multiplayer != true || me.admin == true
-    // Map (the default) or List, kept like the web's `taskdesk-environments-view`.
-    val prefs = remember { ctx.getSharedPreferences("taskdesk-ui", android.content.Context.MODE_PRIVATE) }
-    var viewMode by remember { mutableStateOf(if (prefs.getString("taskdesk-environments-view", "map") == "list") "list" else "map") }
-    fun pickView(m: String) { viewMode = m; prefs.edit().putString("taskdesk-environments-view", m).apply() }
 
     suspend fun loadMesh() { runCatching { api.mesh() }.onSuccess { mesh = it; error = null }.onFailure { error = it.message } }
+    // The network blocks at the end; a device that joined with their code shows up in My devices too.
+    val net = rememberNetworkBlocks(api, pairing)
+    LaunchedEffect(net.mesh) { net.mesh?.let { mesh = it } }
     LaunchedEffect(Unit) {
         launch { loadMesh() }
         launch { runCatching { api.places() }.onSuccess { places = it } }
@@ -94,105 +89,114 @@ fun DevicesScreen(api: Api, me: Me? = null, route: String = "Internet", onBack: 
         runCatching { block() }.onSuccess { error = null }.onFailure { error = it.message }
         loadPlaces()
     }
-    // A new device shows up here once it joined.
-    LaunchedEffect(join) { while (join != null) { delay(4000); loadMesh() } }
-    // The code (or an error) shows at the top of the page, while its buttons sit below Places: scroll up to it, or
-    // the tap looks like it did nothing.
+    // An error shows at the top of the page: scroll up to it, or the tap looks like it did nothing.
     val list = rememberLazyListState()
-    LaunchedEffect(join, error) { if (join != null || error != null) list.animateScrollToItem(0) }
+    LaunchedEffect(error) { if (error != null) list.animateScrollToItem(0) }
 
-    fun add(kind: String) = scope.launch {
-        busy = true
-        runCatching { api.meshJoin(kind) }
-            .onSuccess { join = Join(kind, it.code, runCatching { Instant.parse(it.expires) }.getOrNull()); copied = false; error = null }
-            .onFailure { error = it.message }
-        busy = false
+    val P = dev.taskdesk.mobile.SettingsTree.Places
+    // Load (LoadScreen.kt): is this server big enough for its agents; opened from its row below, back returns here.
+    var showLoad by remember { mutableStateOf(false) }
+    val isServer = pairing.isDemo || (net.isServerNow ?: (me?.multiplayer == true))
+    if (showLoad) {
+        LoadScreen(api, isServer, onBack = { showLoad = false })
+        return
+    }
+    val mapServers = servers?.entries.orEmpty().map { EnvMap.MapServer(it.id, it.label, it.host, it.id == servers?.current) }
+    val devices = EnvMap.envDevices(EnvMap.EnvInput(places.orEmpty(), mesh?.devices.orEmpty(), mapServers,
+        if (isServer) "server" else "computer", servers?.currentLabel ?: tr("This server"), EnvMap.Client("phone", tr("This phone"))))
+    val picked = devices.firstOrNull { it.id == selected }
+    val canForget: (String) -> Boolean = { it != servers?.current }
+    fun select(id: String) { selected = if (selected == id) null else id }
+    fun act(device: EnvMap.EnvDevice, action: String) {
+        when (action) {
+            "use" -> device.place?.let { id -> placeAction { api.defaultPlace(id) } }
+            "switch" -> device.server?.let { id -> fullMap = false; servers?.onSwitch?.invoke(id) }
+            "remove" -> {
+                fullMap = false
+                when (EnvMap.removeTarget(device, admin, canForget)) {
+                    "device" -> removing = mesh?.devices?.firstOrNull { it.id == device.device }
+                    "place" -> removingPlace = places?.firstOrNull { it.id == device.place }
+                    "server" -> net.removing = servers?.entries?.firstOrNull { it.id == device.server }
+                }
+            }
+        }
     }
 
-    Page(tr("Environments"), onBack, list) {
+    Page(tr(dev.taskdesk.mobile.SettingsTree.section("places").key), onBack, list) {
+        if (!pairing.isDemo) ServerInfo.tailscaleNotice(pairing.overTailscale)?.let { t -> item { TailscaleNote(t) } }
         error?.let { e -> item { Text(e, color = p.danger, modifier = Modifier.padding(16.dp)) } }
-        join?.let { j ->
-            item { Head(if (j.kind == "phone") tr("Scan it with the other phone's Taskdesk app") else tr("Paste it into the desktop app on the computer")) }
-            item {
-                Panel {
-                    if (j.kind == "phone") {
-                        val qr = remember(j.code) { qrBitmap(j.code) }
-                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            Image(qr.asImageBitmap(), tr("Invite link for the Taskdesk network"), Modifier.size(240.dp), filterQuality = FilterQuality.None)
-                        }
-                    } else {
-                        Text(j.code, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, maxLines = 4)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { clipboard.setText(AnnotatedString(j.code)); copied = true }, modifier = Modifier.weight(1f)) { Text(if (copied) tr("Copied") else tr("Copy the code")) }
-                            OutlinedButton(onClick = {
-                                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, j.code)
-                                ctx.startActivity(Intent.createChooser(send, tr("Send it to the computer")))
-                            }) { Text(tr("Send")) }
-                        }
-                    }
-                    TextButton(onClick = { join = null; copied = false }) { Text(tr("Done")) }
-                }
-            }
-            item {
-                val until = j.expires?.let { DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault()).format(it) }
-                Foot((if (until != null) tr("Valid once, until {time}. Keep it private: whoever uses it acts as you.", "time" to until) else tr("Valid once. Keep it private: whoever uses it acts as you.")) + if (j.kind == "phone") "" else " " + tr("On the computer: the desktop app's start page, or its menu File › Server › Add Server…"))
-            }
-        }
-
         item {
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((mode, label) in listOf("map" to tr("Map"), "list" to tr("List"))) {
-                    if (viewMode == mode) Button(onClick = { pickView(mode) }, modifier = Modifier.weight(1f)) { Text(label) }
-                    else OutlinedButton(onClick = { pickView(mode) }, modifier = Modifier.weight(1f)) { Text(label) }
+            Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                Button(onClick = { addMenu = true }, colors = ButtonDefaults.buttonColors(containerColor = p.ink, contentColor = p.onInk)) {
+                    Text(tr("Add"))
+                }
+                DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
+                    if (mesh?.on == true) {
+                        DropdownMenuItem(text = { Text(tr("Add phone")) }, onClick = { addMenu = false; net.add("phone") })
+                        DropdownMenuItem(text = { Text(tr("Add computer")) }, onClick = { addMenu = false; net.add("desktop") })
+                    } else if (mesh != null && !pairing.isDemo) {
+                        DropdownMenuItem(text = { Text(tr("Add phone")) }, onClick = { addMenu = false; net.pairPhone() })
+                    }
+                    if (servers != null) DropdownMenuItem(text = { Text(tr("Add server")) },
+                        onClick = { addMenu = false; servers.onAdd() })
+                    if (admin) DropdownMenuItem(text = { Text(tr("Add SSH environment")) }, onClick = {
+                        addMenu = false; placeName = ""; placeSsh = ""; addingPlace = true
+                    })
                 }
             }
         }
-        if (viewMode == "map") {
-            item { EnvMapView(places, admin, route, onDefault = { pl -> placeAction { api.defaultPlace(pl.id) } }, onRemove = { pl -> placeAction { api.removePlace(pl.id) } }) }
-            if (admin) item {
-                OutlinedButton(onClick = { placeName = ""; placeSsh = ""; addingPlace = true }, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth()) { Text(tr("Add a machine over SSH")) }
-            }
-            item { Foot(if (admin) tr("Tap a machine for its details. An admin makes one the default for new tasks or removes one no task runs on.") else tr("An admin of the server adds machines and picks the default.")) }
+        networkInvite(net)
+        if (places == null || mesh == null) {
+            item { CircularProgressIndicator(Modifier.padding(16.dp).size(20.dp), strokeWidth = 2.dp) }
         } else {
-        val placeList = places
-        val m = mesh
-        // The server (one per Taskdesk network), then My devices: every machine once, a computer that is both a device of the network and
-        // a place for tasks as one row (DeviceGroups.kt, web/devicegroups.cases.json).
-        val groups = placeList?.let { DeviceGroups.group(it, m?.devices ?: emptyList()) }
-        item { Head(tr("Server")) }
-        if (groups == null) item { CircularProgressIndicator(Modifier.padding(16.dp).size(20.dp), strokeWidth = 2.dp) }
-        else groups.server.forEach { pl -> item(key = "s-" + pl.id) { MachinePanel(pl, null, pl.name, admin, onDefault = { placeAction { api.defaultPlace(pl.id) } }, onRemovePlace = { removingPlace = pl }, onRemoveDevice = {}) } }
-
-        item { Head(tr("My devices")) }
-        when {
-            groups == null || m == null -> item { CircularProgressIndicator(Modifier.padding(16.dp).size(20.dp), strokeWidth = 2.dp) }
-            else -> {
-                if (groups.rows.isEmpty()) item { Foot(if (m.on) tr("No device yet. Add your computer or a phone.") else tr("The Taskdesk network is off on this server. Devices reach it through Tailscale.")) }
-                groups.rows.forEach { r -> item(key = r.key) { MachinePanel(r.place, r.device, r.name, admin, onDefault = { r.place?.let { pl -> placeAction { api.defaultPlace(pl.id) } } }, onRemovePlace = { removingPlace = r.place }, onRemoveDevice = { removing = r.device }) } }
-                item {
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (m.on) Button(onClick = { add("desktop") }, enabled = !busy, modifier = Modifier.weight(1f)) { Text(tr("Add a computer")) }
-                        if (m.on) OutlinedButton(onClick = { add("phone") }, enabled = !busy, modifier = Modifier.weight(1f)) { Text(tr("Add a phone")) }
+            item { EnvMapView(devices, selected, ::select, Modifier.padding(horizontal = 16.dp), onExpand = { fullMap = true }) }
+            picked?.let { device ->
+                item { EnvDeviceRows(device, EnvMap.actionsFor(device, admin, canForget), { act(device, it) }, detail = true) }
+            }
+            EnvMap.GROUPS.forEach { kind ->
+                val group = devices.filter { it.kind == kind }
+                if (group.isNotEmpty()) {
+                    item { Head(tr(groupName(kind))) }
+                    group.forEach { device ->
+                        item(key = device.id) {
+                            EnvDeviceRows(device, EnvMap.actionsFor(device, admin, canForget), { act(device, it) },
+                                onSelect = { select(device.id) })
+                        }
                     }
                 }
-                item {
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (admin) OutlinedButton(onClick = { placeName = ""; placeSsh = ""; addingPlace = true }, modifier = Modifier.weight(1f)) { Text(tr("Add a machine over SSH")) }
-                        OutlinedButton(onClick = { scope.launch { checking = true; loadPlaces(fresh = true); loadMesh(); checking = false } }, enabled = !checking) { Text(if (checking) tr("Checking…") else tr("Check again")) }
-                    }
-                }
-                item { Foot(if (admin) tr("Make a machine the default for new tasks, or remove one no task runs on. Each device reaches only this server, never another person's devices.") else tr("An admin of the server adds machines and picks the default. Each device reaches only this server, never another person's devices.")) }
             }
         }
+
+        // Where new tasks run: the person's placement settings (server/placement.ts), with a computer linked.
+        if (places?.any { it.mac == true } == true && !windowsOnly) {
+            item { Head(tr(P.WHERE_NEW_TASKS)) }
+            item { PlacementRows({ path, method, body -> api.call(path, method, body) }, windowsOnly) }
         }
 
+        // Load: is this server big enough for its agents (the web's row under Where new tasks run, web/Load.tsx).
+        if (!pairing.isDemo) {
+            item { Spacer8() }
+            item { SettingsRow(tr("Load"), value = if (isServer) tr("Is this server big enough for its agents?") else tr("Is this computer big enough for its agents?")) { showLoad = true } }
+        }
+
+        networkAdvanced(net, api, pairing, onDisconnect)
     }
+    if (fullMap) Dialog(onDismissRequest = { fullMap = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxSize().padding(12.dp)) {
+            TextButton(onClick = { fullMap = false }) { Text(tr("Close")) }
+            EnvMapView(devices, selected, ::select, Modifier.weight(1f), full = true)
+            picked?.let { device ->
+                EnvDeviceRows(device, EnvMap.actionsFor(device, admin, canForget), { act(device, it) }, detail = true)
+            }
+        }
+    }
+    NetworkDialogs(net, me, onDisconnect, servers, onRemove)
 
     removingPlace?.let { pl ->
         AlertDialog(
             onDismissRequest = { removingPlace = null },
             title = { Text(tr("Remove {name}?", "name" to pl.name)) },
-            text = { Text(tr("New tasks no longer run there. Add it again any time.")) },
+            text = { Text(tr("New sessions no longer run there. Add it again any time.")) },
             confirmButton = { TextButton(onClick = { removingPlace = null; placeAction { api.removePlace(pl.id) } }) { Text(tr("Remove"), color = p.danger) } },
             dismissButton = { TextButton(onClick = { removingPlace = null }) { Text(tr("Cancel")) } },
         )
@@ -237,45 +241,45 @@ fun DevicesScreen(api: Api, me: Me? = null, route: String = "Internet", onBack: 
     }
 }
 
-/** One machine of the page: the server, a device of the network, a computer or SSH machine that runs tasks, or a computer that is both. */
-@Composable
-private fun MachinePanel(pl: Place?, d: MeshDevice?, name: String, admin: Boolean, onDefault: () -> Unit, onRemovePlace: () -> Unit, onRemoveDevice: () -> Unit) {
-    val p = LocalPalette.current
-    val own = pl != null && (pl.mac == true || pl.ssh != null)
-    Panel {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(name + (if (pl?.default == true) " · " + tr("New tasks") else "") + (if (own && pl?.status?.ok != false) " · " + tr("Runs agents") else ""), color = p.ink)
-                val state = when {
-                    d != null -> stateOf(d)
-                    pl?.status?.ok == false -> pl.status.error ?: tr("Not reachable")
-                    else -> null
-                }
-                val sub = listOfNotNull(state, pl?.let { x -> x.subtitle.takeIf { it.isNotEmpty() && x.status?.ok != false } }, pl?.ssh?.let { "ssh $it" }).joinToString(" · ")
-                if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.labelSmall, color = if (pl?.status?.ok == false || d?.online == false) p.inkFaint else p.live)
-            }
-            pl?.tasks?.takeIf { it > 0 }?.let { n -> Text(if (n == 1) tr("1 task") else tr("{n} tasks", "n" to n), style = MaterialTheme.typography.labelSmall, color = p.inkFaint) }
-        }
-        val canDefault = admin && pl != null && !pl.default && pl.mac != true
-        val canRemovePlace = admin && pl?.ssh != null && (pl.tasks ?: 0) == 0
-        if (canDefault || canRemovePlace || d != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (canDefault) TextButton(onClick = onDefault) { Text(tr("Default for new tasks")) }
-            if (canRemovePlace) TextButton(onClick = onRemovePlace) { Text(tr("Remove"), color = p.danger) }
-            if (d != null) TextButton(onClick = onRemoveDevice) { Text(tr("Remove from the network"), color = p.danger) }
-        }
-    }
+private fun groupName(kind: String): String = when (kind) {
+    "server" -> "Servers"
+    "computer" -> "Computers"
+    "phone" -> "Phones"
+    else -> "SSH environments"
 }
 
-private data class Join(val kind: String, val code: String, val expires: Instant?)
-
-private fun stateOf(d: MeshDevice): String {
-    if (d.online) return tr("Online")
-    val at = d.lastSeen?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return tr("Offline")
-    val ago = Duration.between(at, Instant.now())
-    return when {
-        ago.toMinutes() < 60 -> tr("Seen {n} min ago", "n" to ago.toMinutes().coerceAtLeast(1))
-        ago.toHours() < 24 -> tr("Seen {n} h ago", "n" to ago.toHours())
-        else -> tr("Seen {n} d ago", "n" to ago.toDays())
+@Composable
+private fun EnvDeviceRows(
+    device: EnvMap.EnvDevice, actions: List<String>, onAction: (String) -> Unit,
+    onSelect: () -> Unit = {}, detail: Boolean = false,
+) {
+    val p = LocalPalette.current
+    var menu by remember { mutableStateOf(false) }
+    fun label(action: String): String = when (action) {
+        "use" -> if (device.isDefault) tr("Used for new sessions") else tr("Use for new sessions")
+        "switch" -> tr("Switch to {name}", "name" to device.name)
+        else -> tr("Remove")
+    }
+    Panel {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).then(if (detail) Modifier else Modifier.clickable(onClick = onSelect))) {
+                EnvDeviceLabel(device)
+            }
+            if (!detail && actions.isNotEmpty()) Box {
+                IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, tr("Actions")) }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    actions.forEach { action ->
+                        DropdownMenuItem(text = { Text(label(action), color = if (action == "remove") p.danger else p.ink) },
+                            enabled = action != "use" || !device.isDefault, onClick = { menu = false; onAction(action) })
+                    }
+                }
+            }
+        }
+        if (detail) actions.forEach { action ->
+            TextButton(onClick = { onAction(action) }, enabled = action != "use" || !device.isDefault) {
+                Text(label(action), color = if (action == "remove") p.danger else p.ink)
+            }
+        }
     }
 }
 

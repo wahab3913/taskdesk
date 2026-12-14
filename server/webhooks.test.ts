@@ -370,6 +370,15 @@ describe('HTTP trigger & management routes', () => {
         assert.equal((await again.json()).taskId, 'task-1');
         assert.deepEqual(started, ['GitHub issues opened: Login fails on Safari']);
 
+        // A form-encoded pull_request delivery is often over the 64 KiB a plain call may send.
+        const large = await fetch(`${baseUrl}/webhook/${token}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-github-event': 'pull_request', 'x-github-delivery': 'd0000000-0000-0000-0000-000000000009' },
+          body: new URLSearchParams({ payload: JSON.stringify({ action: 'opened', pull_request: { title: 'Bump', body: 'x'.repeat(100_000) } }) }).toString(),
+        });
+        assert.equal(large.status, 201);
+        started.pop();
+
         const next = await send('issues', 'd0000000-0000-0000-0000-000000000003', issue);
         assert.equal((await next.json()).taskId, 'task-2');
         assert.equal(started.length, 2);
@@ -512,4 +521,14 @@ test('a delivery goes to the open task whose agent produced one of its links', a
   store.addEvent(side, { kind: 'done', summary: 'Opened the PR.', links: [{ label: 'PR', url: pr }] } as never);
   assert.deepEqual(webhooks.taskForLinks(null, links), { taskId: main, link: pr }, 'the newest wins; a side chat counts for its main task');
   store.flushTasks(); // before after() removes the data folder
+});
+
+test('webhook base: a request through the phone listener is told apart (its address is not the web address)', () => {
+  const at = (localPort: number) => ({ socket: { localPort }, headers: {} }) as unknown as import('node:http').IncomingMessage;
+  assert.equal(routes.viaPhoneListener(at(5272)), true);
+  assert.equal(routes.viaPhoneListener(at(5270)), false);
+  // Through the phone listener the phone's own address never becomes the URL: the fallback is marked private.
+  const base = routes.webhookBase({ socket: { localPort: 5272 }, headers: { host: '100.64.0.9:5272' } } as unknown as import('node:http').IncomingMessage);
+  assert.ok(!base.url.includes('100.64.0.9'), base.url);
+  assert.equal(base.public, false);
 });

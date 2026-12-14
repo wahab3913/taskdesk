@@ -156,7 +156,7 @@ export function readJson<T>(file: string, fallback: T): T {
   }
 }
 
-/** The plain keys of a messenger: kept as secrets in the person's vaults (Settings › Keys, secrets.ts), under
+/** The plain keys of a messenger: kept as secrets in the person's vaults (Settings › Passwords and keys › Keys, secrets.ts), under
  *  these names; secret.json keeps only the rest (an email account's servers). */
 export const MESSENGER_KEYS: Partial<Record<ChannelId, Record<string, string>>> = {
   telegram: { token: 'MESSENGER_TELEGRAM_TOKEN' },
@@ -356,7 +356,11 @@ export function picks(text: string, n: number): number[] | null {
   return nums.length && nums.every((x) => x >= 1 && x <= n) ? nums : null;
 }
 
-/** The person's app language (Settings › Language) for the cards' own texts; English if the settings do not read. */
+/** An agent's issue text (bugreport.ts `offerDraft`): its options are GitHub (`report-send`), Email (`report-email`, while
+ *  sending is on) and Not now. */
+export const isDraftCard = (ev: AskEv) => !!ev.report && !ev.proposal && ev.options.some((o) => o.reply === 'report-send');
+
+/** The person's app language (Settings › App › Language) for the cards' own texts; English if the settings do not read. */
 export function langOf(person: string | null): Language {
   try {
     return getSettings(person).language;
@@ -364,6 +368,10 @@ export function langOf(person: string | null): Language {
     return 'en';
   }
 }
+
+/** Taskdesk's own words to the person's chat (a command's answer, a notice), in their app language: German from
+ *  web/i18n/de/server.ts. Never the agent's text, which goes out as it is. */
+export const ownWords = (person: string | null, text: string): string => serverTextIn(langOf(person), text);
 
 /** A question card as one message (markdown). With `buttons` the hint says to tap. Taskdesk's own words (the hints,
  *  "Reply with one line each") follow `lang` (German from web/i18n/de/server.ts); the agent's words stay as they are.
@@ -381,7 +389,9 @@ export function cardAsk(ev: AskEv, buttons = false, lang: Language = 'en', repea
   if (opts.length) {
     if (!repeat) lines.push('', ...opts.map((o, i) => `${i + 1}. ${o.label}${o.description ? ` – ${o.description}` : ''}`));
     const how = buttons ? 'Tap a choice' : 'Answer with a number';
-    const hint = ev.input ? `${how} or answer in your own words.` : ev.multi ? (buttons ? 'Tap one, or write several numbers (e.g. 1, 3).' : 'Answer with one or more numbers (e.g. 1, 3), or write.') : `${how}, or write.`;
+    // A GitHub card is approved right here: the person's pick is the Send.
+    const viaEmail = ev.options.some((o) => o.reply === 'report-email');
+    const hint = isDraftCard(ev) ? (buttons ? 'Tap how to report it or Not now, or write what to change.' : viaEmail ? 'Answer 1 for GitHub, 2 for email, 3 to drop it, or write what to change.' : 'Answer 1 to send it, 2 to drop it, or write what to change.') : ev.input ? `${how} or answer in your own words.` : ev.multi ? (buttons ? 'Tap one, or write several numbers (e.g. 1, 3).' : 'Answer with one or more numbers (e.g. 1, 3), or write.') : `${how}, or write.`;
     lines.push('', `_${tr(hint)}_`);
   }
   for (const c of ev.commands ?? []) lines.push('', `▶ ${c.label}:`, '```\n' + c.command + '\n```');
@@ -616,9 +626,11 @@ export type InMsg = {
 export async function inbound(person: string | null, ch: ChannelId, m: InMsg): Promise<void> {
   // A person taken off a shared server: their messenger may still deliver, their agent must not run.
   if (person !== null && isMultiplayer() && !getPerson(person)) return;
-  if (m.pick && m.card && !cardOpen(person, m.card)) return void say(person, 'That question is closed already.', [], { log: false, via: channel(ch) });
+  if (m.pick && m.card && !cardOpen(person, m.card)) return void say(person, ownWords(person, 'That question is closed already.'), [], { log: false, via: channel(ch) });
   if (chatState(person).via !== ch) writeChatState(person, { via: ch });
-  let text = m.text.trim();
+  // The person's own words: commands and picks are read from these, without the quote.
+  const own = m.text.trim();
+  let text = own;
   if (m.quoted?.trim()) {
     const qt = m.quoted.trim();
     text = `(Replying to: "${qt.length > 300 ? `${qt.slice(0, 299)}…` : qt}")\n${text}`;
@@ -630,7 +642,7 @@ export async function inbound(person: string | null, ch: ChannelId, m: InMsg): P
   const at = Date.now();
   if (voice) void voiceResult(voice).then((r) => appendChat(person, { at, from: 'person', ref, text: joinVoice(text, r.text) || '(voice message, not transcribed)', voice: true }), () => {});
   else appendChat(person, { at, from: 'person', ref, text });
-  await deliver(person, text, voice, ref, ch);
+  await deliver(person, text, voice, ref, ch, m.files?.length ? text : own);
 }
 
 /** Commands the person can write instead of a message. */
@@ -642,29 +654,30 @@ const inboundNow = new Set<string>();
 const startingFor = new Set<string>();
 
 /** The person's message into the chat task (starting it when there is none). */
-export async function deliver(person: string | null, text: string, voice?: string, ref?: number, ch?: ChannelId) {
+export async function deliver(person: string | null, text: string, voice?: string, ref?: number, ch?: ChannelId, own = text) {
   const ctx: Ctx = person ? { person, actor: { kind: 'person', person } } : { person: null, actor: { kind: 'system' } };
   const st = chatState(person);
   const live = (t: Task | undefined): t is Task => !!t && (person === null || t.owner === person);
   const task = st.taskId ? getTask(st.taskId) : undefined;
   // The whole message is the command ("/new", Telegram's "/new@my_bot"); "/new idea: …" is a message.
-  const cmd = !voice ? COMMANDS[text.trim().toLowerCase().replace(/@\w+$/, '')] : undefined;
-  if (cmd === 'help') return say(person, `Write or speak to me like in any chat. Numbers answer my questions and pick next steps.\n${channel(ch)?.commands ?? '/new: start a fresh chat\n/stop: stop what I am doing'}`);
+  const cmd = !voice ? COMMANDS[own.trim().toLowerCase().replace(/@\w+$/, '')] : undefined;
+  if (cmd === 'help') return say(person, `${ownWords(person, 'Write or speak to me like in any chat. Numbers answer my questions and pick next steps.')}\n${ownWords(person, channel(ch)?.commands ?? '/new: start a fresh chat\n/stop: stop what I am doing')}`);
   if (cmd === 'new') {
     newChat(person);
-    return say(person, 'OK, the next message starts a fresh chat.');
+    return say(person, ownWords(person, 'OK, the next message starts a fresh chat.'));
   }
   // After help and new, which do not call the API: the first load of tools.ts is slow (a test that sends /new should not wait for it).
   const { callApi } = await import('./tools.ts');
   if (cmd === 'stop') {
     if (live(task)) await callApi(ctx, 'POST', `/api/tasks/${task.id}/stop`);
-    return say(person, 'Stopped.');
+    return say(person, ownWords(person, 'Stopped.'));
   }
   if (live(task)) {
     inboundNow.add(task.id);
     try {
-      const r = routeReply(getEvents(task.id), text, voice);
-      if (ref && r.action === 'reply' && r.body.text === text) r.body.text = `[#${ref}] ${text}`.trim();
+      const r = routeReply(getEvents(task.id), own, voice);
+      // An ordinary message (not a pick) goes with its quote and number.
+      if (r.action === 'reply' && r.body.text === own) r.body.text = ref ? `[#${ref}] ${text}`.trim() : text;
       const res = await callApi(ctx, 'POST', `/api/tasks/${task.id}/${r.action}`, { ...r.body, mode: 'continue' });
       if (res.status < 400) return;
       // A next step that cannot be picked any more: send it as a plain message.
@@ -673,7 +686,7 @@ export async function deliver(person: string | null, text: string, voice?: strin
         if (again.status < 400) return;
       }
       console.error(`[chat] reply failed: ${JSON.stringify(res.body)}`);
-      return say(person, `⚠️ Taskdesk could not take this message (${(res.body as { error?: string })?.error ?? res.status}).`);
+      return say(person, ownWords(person, `⚠️ Taskdesk could not take this message (${(res.body as { error?: string })?.error ?? res.status}).`));
     } finally {
       inboundNow.delete(task.id);
     }
@@ -684,7 +697,7 @@ export async function deliver(person: string | null, text: string, voice?: strin
   const id = (res.body as { id?: string })?.id;
   if (res.status >= 400 || !id) {
     console.error(`[chat] new chat failed: ${JSON.stringify(res.body)}`);
-    return say(person, `⚠️ Taskdesk could not start the chat (${(res.body as { error?: string })?.error ?? res.status}).`);
+    return say(person, ownWords(person, `⚠️ Taskdesk could not start the chat (${(res.body as { error?: string })?.error ?? res.status}).`));
   }
   writeChatState(person, { taskId: id });
 }
@@ -694,11 +707,15 @@ export async function deliver(person: string | null, text: string, voice?: strin
 const queues = new Map<string, Promise<void>>();
 
 /** Sends markdown (and media, and a card's choices) to the person's chat, in order, on the messenger they use. */
-export function say(person: string | null, md: string, media: string[] = [], o: { log?: boolean; choices?: { label: string }[]; card?: string; via?: Channel } = {}): Promise<void> {
+/** `strict`: the returned promise fails when this message did not go out (the queue goes on either way). */
+export function say(person: string | null, md: string, media: string[] = [], o: { log?: boolean; choices?: { label: string }[]; card?: string; via?: Channel; strict?: boolean } = {}): Promise<void> {
   const key = keyOf(person);
   const job = (queues.get(key) ?? Promise.resolve()).then(async () => {
     const c = o.via ?? replyChannel(person);
-    if (!c) return;
+    if (!c) {
+      if (o.strict) throw new Error('No messenger is connected');
+      return;
+    }
     if (o.log !== false) appendChat(person, { ...agentEntry(Date.now(), md), ...(media.length ? { text: [md, ...media.map((f) => `[sent ${path.basename(f)}]`)].join('\n') } : {}) });
     const re = replyRef(md);
     const q = re.ref ? refMsg(person, re.ref) : undefined;
@@ -707,14 +724,14 @@ export function say(person: string | null, md: string, media: string[] = [], o: 
   });
   const safe = job.catch((e) => console.error(`[chat] ${key}: send failed: ${(e as Error).message}`));
   queues.set(key, safe);
-  return safe;
+  return o.strict ? job : safe;
 }
 
 /** One line from Taskdesk itself to the person's chat while a messenger is up (logins.ts: a connector that broke);
  *  nothing otherwise. It goes past the chat task: the agent does not see it. */
 export async function notifyChat(person: string | null, text: string): Promise<void> {
   if (!chatLive(person)) return;
-  await say(person, text);
+  await say(person, ownWords(person, text));
 }
 
 /** One emoji (or '' to remove it) as a reaction on a message of the person (its number `to`, else their last one). */
@@ -734,7 +751,8 @@ export async function sendText(person: string | null, text: unknown, media?: unk
   if (typeof text !== 'string' || !text.trim() || text.length > 20_000) throw new Error('text: the message (1 to 20000 characters)');
   const files = Array.isArray(media) ? media.filter((f): f is string => typeof f === 'string') : [];
   if (!chatLive(person)) throw new Error('No messenger is connected');
-  await say(person, text, files);
+  // A message the messenger refused is an error for the caller (a scheduled run's alert), never "sent".
+  await say(person, text, files, { strict: true });
   return { ok: true };
 }
 
@@ -774,8 +792,9 @@ export function startChannels() {
     }
     // A scheduled run's own text stays in the task: a run reaches the chat only on purpose (POST /api/chat/send).
     if (m.event.kind === 'assistant' && task.freshRun) return;
-    // A short line right after an open question ("Waiting for your pick."): the question is the message.
-    if (m.event.kind === 'assistant' && m.event.text.trim().length < 100 && afterOpenAsk(getEvents(task.id), m.event.id)) return;
+    // Text right after an open question in the same turn ("Waiting for your pick.", or the question once more in
+    // other words): the question is the message (whatsappNote: no text after ask_user).
+    if (m.event.kind === 'assistant' && afterOpenAsk(getEvents(task.id), m.event.id)) return;
     const c = replyChannel(person);
     // The card's question already went out as the agent's text just before: only the hint (and buttons) follow.
     const before = m.event.kind === 'ask' ? textBefore(getEvents(task.id), m.event.id) : null;

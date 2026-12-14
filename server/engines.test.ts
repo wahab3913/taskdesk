@@ -158,6 +158,36 @@ test('codexas.ts refuses without a person to run as', async () => {
   await assert.rejects(codex.startThread({ skipGitRepoCheck: true }).run('x'), /not an agent user|codexas/);
 });
 
+test('Codex keeps the JSONL failure when exec exits with only the stdin banner', async () => {
+  const { codexStreamFailure, codexExitFailure } = await import('./runner.ts');
+  const provider = { id: 'codex', kind: 'codex' as const, name: 'OpenAI Codex', models: [''] };
+  const exit = 'Codex Exec exited with code 1: Reading prompt from stdin...\n';
+  const show = (outcome: Parameters<typeof codexExitFailure>[0]) => codexExitFailure(outcome, exit, provider, 'Alice');
+  const credits = { error: null, limit: null };
+  const text = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.';
+  codexStreamFailure(credits, text);
+  codexStreamFailure(credits, text); // Both `error` and `turn.failed` carry the same message.
+  assert.deepEqual(credits, { error: null, limit: { text, resetsAt: null } });
+  assert.equal(show(credits), null);
+
+  const failure = { error: null, limit: null };
+  codexStreamFailure(failure, 'The selected model is unavailable.');
+  assert.equal(show(failure), 'The selected model is unavailable.');
+  assert.equal(show({ error: null, limit: null }), 'Codex stopped (exit code 1) without saying why. Send the message again to go on.');
+  assert.match(show({ error: '401 Unauthorized', limit: null }) ?? '', /not signed in for Alice/);
+});
+
+test('a Codex exit without a failure of its own drops the banner and connector warnings, keeps real errors', async () => {
+  const { codexExitText } = await import('./runner.ts');
+  const warn = (s: string) => `2026-12-14T01:06:00.965720Z  WARN codex_mcp_startup: MCP server unavailable server_name="${s}" reason="initialization failed"`;
+  const noise = `Codex Exec exited with code 1: Reading prompt from stdin...\n${warn('a')}\n${warn('a')}\n`;
+  assert.equal(codexExitText(noise), 'Codex stopped (exit code 1) without saying why. Send the message again to go on.');
+  const real = `${noise}2026-12-14T01:08:37.000000Z ERROR codex_exec: stream disconnected before completion\n`;
+  assert.equal(codexExitText(real), 'Codex Exec exited with code 1: 2026-12-14T01:08:37.000000Z ERROR codex_exec: stream disconnected before completion');
+  assert.equal(codexExitText('Codex Exec exited with code 2: \x1b[31merror: unexpected argument\x1b[0m'), 'Codex Exec exited with code 2: error: unexpected argument');
+  assert.equal(codexExitText('something else'), 'something else');
+});
+
 test('a Codex turn without a sign-in says how to sign in, not the raw transport error', async () => {
   const { CODEX_SIGNED_OUT, codexSignedOut } = await import('./runner.ts');
   assert.ok(CODEX_SIGNED_OUT.test('Codex Exec exited with code 1: unexpected status 401 Unauthorized: Missing bearer or basic authentication in header'));

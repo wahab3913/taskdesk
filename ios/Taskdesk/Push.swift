@@ -34,7 +34,7 @@ final class Push: NSObject, ObservableObject {
     private var token: String?
     /// What each saved server was last told (server id → token and switches): an unchanged one is not sent again.
     private var sentFor: [String: String] = [:]
-    /// This iPhone's own switch (Settings › Profile › Notifications): off, Taskdesk sends it nothing (server/push.ts `muted`).
+    /// This iPhone's own switch (Settings › Notifications): off, Taskdesk sends it nothing (server/push.ts `muted`).
     @Published private(set) var enabled: Bool = UserDefaults.standard.object(forKey: Push.enabledKey) as? Bool ?? true
     private static let enabledKey = "pushEnabled"
 
@@ -147,7 +147,7 @@ final class Push: NSObject, ObservableObject {
         await send(force: true)
     }
 
-    /// One kind on or off (Settings › Profile › Notifications). Kept when the server is not reachable now: the next start sends it.
+    /// One kind on or off (Settings › Notifications). Kept when the server is not reachable now: the next start sends it.
     func setKind(_ id: String, on: Bool) async {
         if on { off.remove(id) } else { off.insert(id) }
         UserDefaults.standard.set(off.sorted(), forKey: Self.offKey)
@@ -220,6 +220,8 @@ final class Push: NSObject, ObservableObject {
             UNNotificationCategory(identifier: "td-ask-option", actions: [answer, reply, remind], intentIdentifiers: []),
             UNNotificationCategory(identifier: "td-done", actions: [reply, remind, archive], intentIdentifiers: []),
             UNNotificationCategory(identifier: "td-task", actions: [reply, remind], intentIdentifiers: []),
+            // clipboard_set (server/clipboard.ts): Copy opens the app, which puts the agent's text into the clipboard.
+            UNNotificationCategory(identifier: "td-clipboard", actions: [UNNotificationAction(identifier: AgentClipboard.copyAction, title: tr("Copy"), options: [.foreground], icon: UNNotificationActionIcon(systemImageName: "doc.on.doc"))], intentIdentifiers: []),
         ]
     }
 
@@ -375,6 +377,15 @@ extension Push: UNUserNotificationCenterDelegate {
 
     /// What a tap on a notification (or one of its buttons) does.
     private nonisolated static func handleTap(action: String, info: [AnyHashable: Any], text: String?) async {
+        // An agent's text for the clipboard (server/clipboard.ts): Copy, or a tap on the notification, copies it.
+        if info["open"] as? String == "clipboard", action != UNNotificationDismissActionIdentifier {
+            if let id = info["clip"] as? String, let pairing = Pairing.load() {
+                var api = API(pairing: pairing)
+                api.direct = true
+                await AgentClipboard.take(id: id, api)
+            }
+            return
+        }
         if action != UNNotificationDefaultActionIdentifier && action != UNNotificationDismissActionIdentifier {
             await Push.perform(action, info: info, text: text)
             return

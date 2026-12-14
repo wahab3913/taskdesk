@@ -77,3 +77,90 @@ test('deleteAfter only touches a file on the computer: an uploaded file has noth
   assert.equal((r.body as { added: number }).added, 1);
   assert.equal((r.body as { trashed?: boolean }).trashed, undefined);
 });
+
+test("an item from the API never gets a name Taskdesk keeps for itself: a connector's sign-in, its own services, the kit's own keys", async () => {
+  const { findSecret, allSecrets, CRED_SERVICE } = await import('./secrets.ts');
+  const { putItem } = await import('./pwstore.ts');
+  const reserved = [
+    { name: 'gmail', service: CRED_SERVICE },
+    { name: 'gmail', service: ` ${CRED_SERVICE} ` },
+    { name: 'acct', service: 'taskdesk-accounts' },
+    { name: 'TASKDESK_KIT_GATEWAY_TOKEN', service: 'taskdesk' },
+    { name: 'GITHUB_APP_TOKEN' },
+  ];
+  for (const ctx of [agent, LOCAL_CTX]) {
+    for (const secret of reserved) {
+      const r = await callApi(ctx, 'POST', '/api/passwords/item', { slug: 'agents', kind: 'secret', title: 'x', value: '{"logins":{"accessToken":"planted"}}', secret });
+      assert.equal(r.status, 400, `${ctx.via ?? 'person'} ${JSON.stringify(secret)}: ${JSON.stringify(r.body)}`);
+      assert.match(String((r.body as { error: string }).error), /Taskdesk keeps them|Taskdesk's own|the kit's own/);
+    }
+  }
+  assert.equal(findSecret('', 'gmail', CRED_SERVICE), null, 'nothing planted for the connector');
+  // The person cannot turn an item into one later either.
+  const ok = await callApi(LOCAL_CTX, 'POST', '/api/passwords/item', { slug: 'agents', kind: 'secret', title: 'Linear', value: 'lin_api_example', secret: { name: 'LINEAR_API_KEY' } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  const id = (ok.body as { item: { id: string } }).item.id;
+  const turn = await callApi(LOCAL_CTX, 'POST', '/api/passwords/item', { slug: 'agents', id, secret: { name: 'gmail', service: CRED_SERVICE } });
+  assert.equal(turn.status, 400);
+  assert.deepEqual(allSecrets('').map((f) => `${f.item.secret!.service}/${f.item.secret!.name}`), ['taskdesk/LINEAR_API_KEY']);
+  // Taskdesk itself still writes a connector's sign-in (connseal.ts).
+  putItem('', 'agents', { kind: 'secret', title: 'gmail sign-in', value: '{}', secret: { name: 'gmail', service: CRED_SERVICE } }, undefined, Date.now(), true);
+  assert.equal(findSecret('', 'gmail', CRED_SERVICE)?.item.title, 'gmail sign-in');
+  assert.throws(() => putItem('', 'agents', { kind: 'secret', title: 'again', value: '{}', secret: { name: 'gmail', service: CRED_SERVICE } }), /Taskdesk keeps them/);
+});
+
+test("a vault's Rename, Delete vault and its archive from the phone app: the person's own calls, the archive through the phone's vault calls", async () => {
+  const http = await import('node:http');
+  const { allowed, vaultRoute } = await import('./mobile.ts');
+  const made = await callApi(LOCAL_CTX, 'POST', '/api/passwords/vault', { name: 'Phone vault', level: 'free' });
+  assert.equal(made.status, 200, JSON.stringify(made.body));
+  const slug = (made.body as { vault: { slug: string } }).vault.slug;
+  // The phone listener lets these two through; the route acts on the person's own vaults.
+  assert.ok(allowed('POST', ['api', 'passwords', 'rename']) && allowed('POST', ['api', 'passwords', 'delete-vault']));
+  const renamed = await callApi(LOCAL_CTX, 'POST', '/api/passwords/rename', { slug, name: 'Renamed on the phone' });
+  assert.equal(renamed.status, 200, JSON.stringify(renamed.body));
+  assert.deepEqual((renamed.body as { vault: { slug: string; name: string } }).vault, { slug, name: 'Renamed on the phone', level: 'free' });
+  // Two items: one goes to the archive and comes back, the other goes for good.
+  const add = async (title: string) => ((await callApi(LOCAL_CTX, 'POST', '/api/passwords/item', { slug, title, urls: ['https://example.com'], username: 'a@example.com', password: 'x-1-y-2-z-3' })).body as { item: { id: string } }).item.id;
+  const keep = await add('Keep');
+  const drop = await add('Drop');
+  const phone = (rest: string[], body: unknown) =>
+    new Promise<{ status: number; body: Record<string, unknown> }>((resolve) => {
+      const srv = http.createServer((req, r) => void vaultRoute(LOCAL_CTX, req, r, 'POST', ['api', 'vault', ...rest]));
+      srv.listen(0, '127.0.0.1', () => {
+        const port = (srv.address() as { port: number }).port;
+        const req = http.request({ port, method: 'POST', host: '127.0.0.1', headers: { 'content-type': 'application/json' } }, (r) => {
+          let b = '';
+          r.on('data', (c) => (b += c));
+          r.on('end', () => (srv.close(), resolve({ status: r.statusCode ?? 0, body: JSON.parse(b) })));
+        });
+        req.end(JSON.stringify(body));
+      });
+    });
+  const items = async () => ((await callApi(LOCAL_CTX, 'GET', `/api/passwords/${slug}/items`)).body as { items: { id: string; archived: boolean }[] }).items;
+  for (const id of [keep, drop]) assert.equal((await phone(['passwords', 'delete'], { vault: slug, id })).body.ok, true);
+  assert.deepEqual((await items()).map((i) => i.archived), [true, true]);
+  assert.equal((await phone(['passwords', 'restore'], { vault: slug, id: keep })).body.ok, true);
+  assert.equal((await phone(['passwords', 'delete'], { vault: slug, id: drop, archive: false })).body.ok, true);
+  assert.deepEqual((await items()).map((i) => [i.id, i.archived]), [[keep, false]]);
+  // Delete vault: it is gone with every item.
+  assert.equal((await callApi(LOCAL_CTX, 'POST', '/api/passwords/delete-vault', { slug })).status, 200);
+  const page = (await callApi(LOCAL_CTX, 'GET', '/api/passwords')).body as { vaults: { slug: string }[] };
+  assert.ok(!page.vaults.some((v) => v.slug === slug));
+});
+
+test("Move to a protected vault… from the phone app: the suggestions (not the item list) and move-many", async () => {
+  const { allowed } = await import('./mobile.ts');
+  const from = ((await callApi(LOCAL_CTX, 'POST', '/api/passwords/vault', { name: 'Imported', level: 'free' })).body as { vault: { slug: string } }).vault.slug;
+  const to = ((await callApi(LOCAL_CTX, 'POST', '/api/passwords/vault', { name: 'Later protected', level: 'free' })).body as { vault: { slug: string } }).vault.slug;
+  const card = ((await callApi(LOCAL_CTX, 'POST', '/api/passwords/item', { slug: from, kind: 'card', title: 'Visa', card: { number: '4242424242424242', expMonth: '12', expYear: '2030' } })).body as { item: { id: string } }).item.id;
+  await callApi(LOCAL_CTX, 'POST', '/api/passwords/item', { slug: from, title: 'Blog', urls: ['https://blog.example.com'], username: 'me', password: 'x-1-y-2-z-3' });
+  assert.ok(allowed('GET', ['api', 'passwords', from, 'suggestions']) && allowed('POST', ['api', 'passwords', 'move-many']));
+  assert.equal(allowed('GET', ['api', 'passwords', from, 'items']), false);
+  const s = (await callApi(LOCAL_CTX, 'GET', `/api/passwords/${from}/suggestions`)).body as { suggestions: { id: string; category: string }[] };
+  assert.deepEqual(s.suggestions.map((x) => [x.id, x.category]), [[card, 'card']]);
+  const moved = await callApi(LOCAL_CTX, 'POST', '/api/passwords/move-many', { slug: from, ids: [card], to });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  assert.equal((moved.body as { moved: number }).moved, 1);
+  assert.deepEqual(((await callApi(LOCAL_CTX, 'GET', `/api/passwords/${from}/suggestions`)).body as { suggestions: unknown[] }).suggestions, []);
+});

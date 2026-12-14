@@ -1,10 +1,10 @@
 // Start a task like a new session in Claude Code desktop: a big composer in the middle, folder and model in its bar.
-import { type Draft, openDraft, read, saveDraft, write } from './newdraft.ts';
+import { type Draft, openDraft, read, saveDraft, shownError, write } from './newdraft.ts';
 import { modKey } from './keys.ts';
-import { RefChips, useAttachments } from './Attach.tsx';
+import { keptKey, RefChips, useAttachments } from './Attach.tsx';
 import { cutLine, dropRef, goneRefs, insertRef, plainRefs, promptFirstLine } from './imagerefs.ts';
 import { type ReactElement, useEffect, useMemo, useRef, useState } from 'react';
-import { api, type GitInfo, type SidebarProject, type Task, type VoiceMeta } from './api.ts';
+import { api, isViewOnly, onViewOnly, VIEW_ONLY, type GitInfo, type SidebarProject, type Task, type VoiceMeta } from './api.ts';
 import { createModelFields, resolveSessionModel } from './defaultModel.ts';
 import { AUTO_PICK, isAutoPick, providerCan, syncDefaultModel, useModels, type Pick } from './Models.tsx';
 import { ModelPicker, optionsOf } from './ModelPicker.tsx';
@@ -19,6 +19,7 @@ import { PlacePicker, placeName, usePlaces } from './Places.tsx';
 import { myId } from './team.ts';
 import { FolderRefPicker } from './FolderRef.tsx';
 import { atTrigger, insertFolder } from './folderrefs.ts';
+import { fold, hasFolded } from './find.ts';
 import { isServerMode } from './mode.ts';
 import { getCaps } from './caps.ts';
 import { REPEAT_OFF, repeatWords, toCron, type Repeat } from './repeat.ts';
@@ -28,6 +29,8 @@ import { Notice, Empty, Chip, Button, IconButton, Kbd } from "./ui.tsx";
 import { Input } from "./components/ui/input.tsx";
 import { Textarea } from "./components/ui/textarea.tsx";
 import { chipClass } from "./ui/classes.ts";
+
+const NEW_FILES = keptKey('new');
 
 /**
  * Private (⇧⌘I): the Mac app showing a server can start the task in the Mac's own Taskdesk instead, a private session
@@ -67,10 +70,10 @@ export function FolderPicker({ folders, current, onPick, onClose }: { folders: F
   const [active, setActive] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
   const rows = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    const match = folders.filter((f) => !needle || f.path.toLowerCase().includes(needle));
+    const needle = fold(q.trim());
+    const match = folders.filter((f) => !needle || hasFolded(f.path, needle));
     const typed = /^[~/]/.test(q.trim()) && !folders.some((f) => f.path === q.trim()) ? [{ path: q.trim(), recent: false, typed: true }] : [];
-    const auto = !needle || 'automatic'.includes(needle) ? [{ path: AUTO_FOLDER, recent: false, typed: false }] : [];
+    const auto = !needle || hasFolded('automatic', needle) ? [{ path: AUTO_FOLDER, recent: false, typed: false }] : [];
     return [...typed, ...auto, ...match.map((f) => ({ ...f, typed: false }))];
   }, [folders, q]);
   useEffect(() => setActive(0), [q]);
@@ -151,7 +154,7 @@ export type NewTask = {
 /** `developer` (web/features.ts): folders, branches and places show. Off: the agent picks the folder by itself and the
  *  chips are the person's projects (the sidebar's own folders) instead of folders on disk. */
 export function NewSession({ onCancel, onStart, waiting, onTake, developer = true, projects = [], initialProject = null }: { onCancel: () => void; onStart: (n: NewTask) => void; waiting: Draft[]; onTake: (draft: Draft) => void; developer?: boolean; projects?: SidebarProject[]; initialProject?: string | null }) {
-  const [draft] = useState(() => openDraft(waiting, initialProject));
+  const [draft] = useState(() => openDraft(read(NEW_FILES) ? [] : waiting, initialProject));
   const nextDraft = waiting.find((d) => d !== draft);
   const [prompt, setPrompt] = useState(draft.text);
   // Every new task starts on "Automatic"; a folder picked here is for this task only.
@@ -184,7 +187,7 @@ export function NewSession({ onCancel, onStart, waiting, onTake, developer = tru
   const [traits, setTraits] = useState<Traits | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [info, setInfo] = useState<(GitInfo & { exists: boolean; instructions?: boolean }) | null>(null);
-  const [picker, setPicker] = useState<'folder' | 'model' | 'place' | 'repeat' | null>(() => (repeatNext ? ((repeatNext = false), 'repeat') : null));
+  const [picker, setPicker] = useState<'folder' | 'model' | 'place' | 'repeat' | 'project' | null>(() => (repeatNext ? ((repeatNext = false), 'repeat') : null));
   // Repeat (web/repeat.ts): the task starts now and runs again on this schedule (a job the service adds, server/addjob.ts).
   const [repeat, setRepeat] = useState<Repeat>(REPEAT_OFF);
   const tr = useT();
@@ -198,7 +201,13 @@ export function NewSession({ onCancel, onStart, waiting, onTake, developer = tru
   const [incognitoOn, setIncognitoOn] = useState(false);
   const incognito = incognitoOn && canIncognito;
   const [privateError, setPrivateError] = useState<string | null>(null);
-  const error = privateError ?? draft.error;
+  // Follows the live connection (api.ts setViewOnly), so an "Offline" refusal goes once Taskdesk is back.
+  const [viewOnly, setViewOnlyState] = useState(isViewOnly);
+  useEffect(() => {
+    setViewOnlyState(isViewOnly());
+    return onViewOnly(setViewOnlyState);
+  }, []);
+  const error = shownError(privateError ?? draft.error, viewOnly, VIEW_ONLY);
   const textRef = useRef<HTMLTextAreaElement>(null);
   // Enter or R on the New task page while its text field lost focus (App's key handler sends it).
   useEffect(() => {
@@ -271,7 +280,7 @@ export function NewSession({ onCancel, onStart, waiting, onTake, developer = tru
       prevPrompt.current = dropRef(prevPrompt.current, n);
       setPrompt((cur) => dropRef(cur, n));
     },
-  });
+  }, NEW_FILES);
   // A label deleted from the text (select and delete, cut) takes its image out too, like its X does.
   useEffect(() => {
     const gone = goneRefs(prevPrompt.current, prompt);
@@ -502,21 +511,58 @@ export function NewSession({ onCancel, onStart, waiting, onTake, developer = tru
           {(!incognito || starters.length > 0) && (
             <div className="ns-chips" role="group" aria-label={tr('Options')}>
               {!incognito && !developer && (<>
-              <Chip on={project === null} onClick={() => setProject(null)} data-tip={tr('No project: the task stays in the main list')}>
-                <I.tray />
-                <span>{tr('No project')}</span>
-              </Chip>
-              {[...projects.map((p) => p.name), ...(project && !projects.some((p) => p.name === project) ? [project] : [])].map((p) => (
-                <Chip on={project === p} key={p} onClick={() => setProject(p)} data-tip={tr('Put the task into {project} in the sidebar', { project: p })}>
-                  <I.folder />
-                  <span>{p}</span>
-                </Chip>
-              ))}
+              {/* The project: one chip with the pick and a list behind it (like Repeat), not a chip per project, so
+                  the row stays one line however many projects there are. Its last row makes a new project. */}
               {newProject === null ? (
-                <Chip onClick={() => setNewProject('')} data-tip={tr('A new project in the sidebar')}>
-                  <I.plus />
-                  <span>{tr('New project…')}</span>
-                </Chip>
+                <PickPopover
+                  open={picker === 'project'}
+                  onOpenChange={(o) => (o ? setPicker('project') : closePicker())}
+                  label={tr('Project')}
+                  returnFocus={false}
+                  trigger={
+                    <Chip on={project !== null} data-tip={project ? tr('Put the task into {project} in the sidebar', { project }) : tr('No project: the task stays in the main list')}>
+                      {project ? <I.folder /> : <I.tray />}
+                      <span>{project ?? tr('No project')}</span>
+                      <span className="caret" />
+                    </Chip>
+                  }
+                >
+                  <div className="pick-list" role="radiogroup" aria-label={tr('Project')}>
+                    {[null, ...projects.map((p) => p.name), ...(project && !projects.some((p) => p.name === project) ? [project] : [])].map((p) => (
+                      <button /* design-lint: allow the shared row of a PickPopover list, as in Repeat.tsx */
+                        key={p ?? ''}
+                        type="button"
+                        role="radio"
+                        aria-checked={project === p}
+                        className={`pick-row ${project === p ? 'on' : ''}`}
+                        onClick={() => {
+                          setProject(p);
+                          closePicker();
+                        }}
+                      >
+                        {p ? <I.folder /> : <I.tray />}
+                        <span className="pick-name">{p ?? tr('No project')}</span>
+                        {project === p && (
+                          <span className="pick-check">
+                            <I.check />
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                    <button /* design-lint: allow the shared row of a PickPopover list, as in Repeat.tsx */
+                      type="button"
+                      className="pick-row"
+                      onClick={() => {
+                        // The name input takes focus next, not the task description.
+                        setPicker(null);
+                        setNewProject('');
+                      }}
+                    >
+                      <I.plus />
+                      <span className="pick-name">{tr('New project…')}</span>
+                    </button>
+                  </div>
+                </PickPopover>
               ) : (
                 <Input
                   className={chipClass(false, "md", false, "ns-chip-input")}
@@ -551,7 +597,7 @@ export function NewSession({ onCancel, onStart, waiting, onTake, developer = tru
             </div>
           )}
           <div className="new-inner ns-bottom">
-            <div ref={composerRef} className={`composer big ${incognito ? 'incognito' : privateOn ? 'private' : ''}`}>
+            <div ref={composerRef} className={`composer big ${incognito ? 'incognito' : privateOn ? 'private' : ''}${voice.recording ? ' voicing' : ''}`}>
               {files.chips}
               {files.picker}
               {folderPick && (

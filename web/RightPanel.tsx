@@ -11,7 +11,7 @@ import { useT } from "./i18n.ts";
 import { Button, CloseX, IconButton, Kbd } from "./ui.tsx";
 import { ariaKeys } from "./keys.ts";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu.tsx";
-import type { TabId, Tool } from "./paneltabs.ts";
+import { toolOf, type TabId, type Tool } from "./paneltabs.ts";
 
 /** A tool in the launcher. `extra`: what it has now (Changes: +N −M, Background jobs: how many run). */
 export type LauncherItem = { id: Tool; label: string; icon: ReactNode; keys?: string; extra?: ReactNode; run: () => void };
@@ -66,7 +66,7 @@ export function RightPanel({ off = false, tabs, active, narrow, items, launcher,
           {it.keys && <Kbd hint>{it.keys}</Kbd>}
         </DropdownMenuItem>
       ) : (
-        <Button key={it.id} variant="ghost" className="rp-launch" icon={it.icon} kbd={it.keys} onClick={() => { setLauncher(false); it.run(); }}>
+        <Button key={it.id} variant="outline" className="rp-launch" icon={it.icon} kbd={it.keys} onClick={() => { setLauncher(false); it.run(); }}>
           <span className="rp-launch-label">{it.label}</span>
           {it.extra && <span className="rp-extra">{it.extra}</span>}
         </Button>
@@ -77,7 +77,7 @@ export function RightPanel({ off = false, tabs, active, narrow, items, launcher,
       <div className="preview-head rp-strip">
         <div className="rp-tabs" role="tablist" aria-label={tr("Open tools")} ref={strip} onKeyDown={onKey}>
           {tabs.map((t) => (
-            <span key={t.id} className={`rp-tab${t.id === active ? " on" : ""}`}>
+            <span key={t.id} data-tool={toolOf(t.id)} className={`rp-tab${t.id === active ? " on" : ""}`}>
               <Button variant="ghost" size="sm" className="rp-tab-name" role="tab" aria-selected={t.id === active} tabIndex={t.id === active ? 0 : -1} onClick={() => onPick(t.id)} title={t.title ?? t.label}>
                 {t.icon}
                 <span>{t.label}</span>
@@ -86,9 +86,9 @@ export function RightPanel({ off = false, tabs, active, narrow, items, launcher,
             </span>
           ))}
         </div>
-        {/* The + menu opens only over a tab: without one the same list stands in the panel's middle. A menu left open
-            there (a tool picked from the middle) kept the whole page from taking clicks (the menu is modal). */}
-        {items.length > 0 && <DropdownMenu open={launcher && active !== null} onOpenChange={(v) => setLauncher(v && active !== null)}>
+        {/* The + menu, also while the panel has no tab yet (the same list stands in its middle then). Picking a tool from
+            the middle closes it first (`setLauncher(false)`): a menu left open (it is modal) kept the page from taking clicks. */}
+        {items.length > 0 && <DropdownMenu open={launcher && !off} onOpenChange={(v) => setLauncher(v && !off)}>
           <DropdownMenuTrigger asChild>
             <IconButton className="rp-add" tip={tr("Open a tool · +")} label={tr("Open a tool")}>
               <I.plus />
@@ -114,7 +114,7 @@ export function RightPanel({ off = false, tabs, active, narrow, items, launcher,
         {!off && active === null && (
           <div className="rp-empty" role="group" aria-label={tr("Open a tool")}>
             <p className="rp-empty-title">{tr("Open a tool")}</p>
-            {list(false)}
+            <div className="rp-launch-group">{list(false)}</div>
           </div>
         )}
       </div>

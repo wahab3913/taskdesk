@@ -28,11 +28,14 @@ export function compareVersions(a, b) {
 export const formatVersion = (v) => `${v.major}.${v.minor}.${v.patch}${v.beta === null ? '' : `-beta.${v.beta}`}`
 export const nextPatch = (version) => { const v = parseVersion(version); if (!v) throw new Error(`Not a version: ${version}`); return `${v.major}.${v.minor}.${v.patch + 1}` }
 /**
- * The version master moves to after a stable (docs/RELEASING.md, "Versions"): every regular stable raises the middle
- * number (0.4.0, 0.5.0, …), so after X.Y.Z master is X.(Y+1).0. A hotfix raises the last number (0.4.1) on a release
- * branch and never touches master's version, which is already on the next minor.
+ * The version master moves to after the stable `released` (docs/RELEASING.md, "Version names"): every stable is a patch,
+ * so after X.Y.Z master is X.Y.(Z+1). Never back: master's `current` version stays when it is already past that (a new
+ * minor X.(Y+1).0 set by hand in a pull request, or master after a hotfix from an older release/X.Y branch).
  */
-export const nextMinor = (version) => { const v = parseVersion(version); if (!v) throw new Error(`Not a version: ${version}`); return `${v.major}.${v.minor + 1}.0` }
+export function versionAfterStable(released, current) {
+  const next = nextPatch(released)
+  return compareVersions(next, current) > 0 ? next : current
+}
 
 /** "release/0.4" → { major: 0, minor: 4, prefix: "0.4" }; null for any other branch name. */
 export function parseReleaseBranch(branch) {
@@ -51,7 +54,7 @@ export const newestBeta = (tags) => releaseTags(tags).find((t) => t.beta !== nul
 /**
  * The release tags of the trunk whose package.json says `version`: a beta or stable of an older minor (0.4.1-beta.1
  * once master is on 0.5.0) was made on its release/X.Y hotfix branch and is not on the trunk, so it is never the
- * trunk's last beta (planBeta's "older than the last beta" check, planNightly's start). Other tags pass unchanged.
+ * trunk's last beta (planBeta's "older than the last beta" check). Other tags pass unchanged.
  */
 export function trunkTags(tags, version) {
   const cur = parseVersion(version)
@@ -85,7 +88,7 @@ export function versionGap(pkgVersion, tags, { releaseBranch } = {}) {
     }
     return `package.json is ${pkgVersion}, which is not newer than the stable ${stable.tag}: ${releaseBranch} is older than the current stable release.`
   }
-  return `package.json is ${pkgVersion}, which is already released as the stable ${stable.tag}: merge the version bump first (the pull request of the branch changelog-${stable.tag}, which raises package.json, ios/project.yml and android/VERSION to ${nextMinor(stable.version)}), then make the beta.`
+  return `package.json is ${pkgVersion}, which is already released as the stable ${stable.tag}: merge the version bump first (the pull request of the branch changelog-${stable.tag}, which raises package.json, ios/project.yml and android/VERSION to ${nextPatch(stable.version)}), then make the beta.`
 }
 
 /**
@@ -316,7 +319,20 @@ export const notesFromCommits = (subjects) => subjects.length ? subjects.map((s)
 export const thanksLines = (logins) => {
   const people = [...new Set(logins.filter((l) => l && !/\[bot\]$|-bot$/i.test(l)))].sort((a, b) => a.localeCompare(b))
   const thanks = people.length ? `Thanks to everyone who contributed to this release: ${people.map((l) => `@${l}`).join(', ')}.` : ''
-  return [thanks, 'If Taskdesk is useful to you, a star helps other people find it.'].filter(Boolean).join('\n\n')
+  return [thanks, 'If this release helped you, [star Taskdesk on GitHub](https://github.com/taskdeskdev/taskdesk) so others can find it.'].filter(Boolean).join('\n\n')
+}
+
+/** Bind the approved text to the exact candidate and keep its machine-read metadata in the publisher. */
+export function reviewedReleaseNotes(plan, review) {
+  const text = review?.text?.trim()
+  if (!text) throw new Error('Provide the reviewed release notes from the approved dry run.')
+  if (review.tag !== plan.tag || review.sha !== plan.sha) {
+    throw new Error(`The reviewed release must match ${plan.tag} on ${plan.sha}. Run a new dry run and review its notes.`)
+  }
+  if (/iPhone build:|Android:\s*[\d.]+\s*\(\d+\)|^Platforms:|<!--\s*desktop:/im.test(text)) {
+    throw new Error('Remove the build and platform metadata from the reviewed notes. The workflow adds it.')
+  }
+  return text
 }
 
 export const hoursSince = (iso, now = Date.now()) => iso ? Math.round((now - Date.parse(iso)) / 36e5) : null
@@ -372,81 +388,15 @@ export function playBuildFor(tracks, track, code) {
   return older.length ? pick(older[0], true) : null
 }
 
-/**
- * Files no person who uses Taskdesk notices: docs/ and top-level Markdown, CI, tests and the release scripts themselves.
- * Markdown elsewhere ships and is read at run time (kit profiles' CLAUDE.md, kit/retro/*.md, skills' SKILL.md), so it
- * counts. A nightly beta needs at least one changed file outside QUIET since the last beta (userVisible).
- */
-const QUIET = [
-  /^docs\//, /^[^/]+\.md$/, /^\.github\//, /^\.githooks\//, /^\.private-scan\.json$/, /^LICENSE/, /(^|\/)test\//, /\.test\.[cm]?[jt]sx?$/,
-  /\.cases\.json$/, /^ios\/TaskdeskTests\//, /^android\/app\/src\/test\//, /^scripts\/(release-|promote|play-promote|testflight-public|appstore-release)/,
-]
-/** Whether a list of changed file names holds a change people notice (anything outside QUIET). */
-export const userVisible = (files) => (files ?? []).some((f) => !QUIET.some((re) => re.test(f)))
-
-/**
- * The nightly beta (promote.yml on schedule, docs/RELEASING.md "Nightly beta"): which commit, or why none tonight.
- * `commits`: master's commits newer than the last beta, newest first, each { sha, desktop, ci }: desktop is 'complete'
- * (a desktop build of that very commit with its macOS files), else 'none', 'running', 'failed' or 'incomplete'; ci
- * (ciState) only matters for a commit with a complete desktop build. A commit without one is passed over for the newest
- * older commit that has one (the newest merge's desktop build still runs or failed, or the merge did not change the
- * app); a commit with one whose checks are not green ends the night. Gates: an open `regression` issue, and a
- * user-visible change since the last beta (`filesSince(sha)`: the changed files between the last beta and that commit).
- * Returns { pick, passed: [{ sha, desktop }] } or { skip: <reason> }.
- */
-export function pickNightly({ commits, regressions = [], filesSince = () => [], lastBetaHours = null, tagOk = () => true }) {
-  // Duplicate fire guard: GitHub may start a scheduled run very late or twice; one beta a night is enough.
-  if (lastBetaHours !== null && lastBetaHours < NIGHTLY_GAP_HOURS) return { skip: `the last beta is only ${lastBetaHours} h old (a nightly beta waits ${NIGHTLY_GAP_HOURS} h after the last one)` }
-  if (regressions.length) return { skip: `an open regression blocks the beta: ${regressions.map((r) => `#${r.number}`).join(', ')}` }
-  if (!commits?.length) return { skip: 'no new commit on master since the last beta' }
-  const passed = []
-  for (const c of commits) {
-    if (c.desktop !== 'complete') { passed.push({ sha: c.sha, desktop: c.desktop }); continue }
-    if (!isGreen(c.ci)) return { skip: `the checks of ${c.sha.slice(0, 8)} (the newest commit with its own desktop build) are ${c.ci ?? 'unknown'}` }
-    if (!userVisible(filesSince(c.sha))) return { skip: `no user-visible change since the last beta (up to ${c.sha.slice(0, 8)}: only docs, CI or tests)` }
-    const why = tagOk(c.sha)
-    if (why !== true) return { skip: why }
-    return { pick: c, passed }
-  }
-  const why = [...new Set(passed.map((p) => p.desktop))].join(', ')
-  return { skip: `no commit since the last beta has a complete desktop build of its own (${passed.length} commit(s): ${why})` }
-}
-
-/** Hours a nightly beta waits after the last beta (a late or doubled scheduled run makes no second beta). */
-export const NIGHTLY_GAP_HOURS = 20
-
-/** Whether the repository variable NIGHTLY_BETA pauses the nightly beta: off, false or 0, in any case. */
-export const nightlyPaused = (value) => ['off', 'false', '0', 'no'].includes(String(value ?? '').trim().toLowerCase())
-
-/**
- * A commit's CI state for the nightly beta: like ciState, but while one of its own required checks on master is still
- * running it is 'pending', even when its pull request's checks passed ('green-pr' alone is not enough at night).
- */
-export function nightlyCi(own, pr = null, required = REQUIRED_CHECKS) {
-  if ((own ?? []).some((r) => required.includes(r.name) && r.status !== 'completed')) return 'pending'
-  return ciState(own, pr, required)
-}
-
-/**
- * Whether a nightly schedule run goes on: Actions cron is UTC and Berlin has summer time, so promote.yml runs at 02:00
- * and 03:00 UTC and only the one that is 04:00 in Berlin goes on. `schedule` is the run's cron line
- * (github.event.schedule), `offset` Berlin's UTC offset now (TZ=Europe/Berlin date +%z: +0100 or +0200). The cron line,
- * not the clock, decides, so a run GitHub starts late still counts for its own hour (and never twice a night).
- */
-export function nightlyHour(schedule, offset) {
-  const utc = /^\s*\d+\s+(\d+)\s/.exec(schedule ?? '')?.[1]
-  const off = /^([+-])(\d\d)(\d\d)$/.exec(offset ?? '')
-  if (utc === undefined || !off) return false
-  const hours = (off[1] === '-' ? -1 : 1) * Number(off[2])
-  return (Number(utc) + hours + 24) % 24 === 4
-}
+/** Whether a repository variable that holds a release (STABLE_PROMOTE, PLAY_PROMOTE) is set: off, false, 0 or no, in any case. */
+export const isOff = (value) => ['off', 'false', '0', 'no'].includes(String(value ?? '').trim().toLowerCase())
 
 /**
  * The beta a stable release takes (Monday and Thursday train, docs/RELEASING.md): the newest beta that is at least
  * `minHours` old, newer than the stable release, and no open `regression` issue at all. `betas`
  * newest first ({ tag, version, date }), `regressions` the open ones ({ number, createdAt }). → { beta } or { reason }.
  */
-export function pickStableBeta({ betas, stable = null, regressions = [], now = Date.now(), minHours = 72 }) {
+export function pickStableBeta({ betas, stable = null, regressions = [], now = Date.now(), minHours = 24 }) {
   // Any open regression blocks the train (also one labelled long after it was opened): nobody knows which betas carry it.
   if (regressions.length) return { reason: `An open regression blocks the stable release: ${regressions.map((r) => `#${r.number}`).join(', ')}.` }
   const newer = (betas ?? []).filter((b) => !stable || compareVersions(b.version, stable.version) > 0)
@@ -457,10 +407,10 @@ export function pickStableBeta({ betas, stable = null, regressions = [], now = D
 }
 
 /**
- * After a stable vX.Y.Z made from an older beta of the same version (betas X.Y.Z-beta.N+1… came later, every night),
+ * After a stable vX.Y.Z made from an older beta of the same version (betas X.Y.Z-beta.N+1… came later),
  * the beta channel would install the stable, older code (a release sorts after all its betas). The promotion may tag
- * the newest beta's commit again as the first beta of the next minor, X.(Y+1).0-beta.1, right after the stable, but
- * only when that commit's package.json says X.(Y+1).0: a tag never names another version than the builds of its commit
+ * the newest beta's commit again as the first beta of the next version, X.Y.(Z+1)-beta.1, right after the stable, but
+ * only when that commit's package.json says X.Y.(Z+1): a tag never names another version than the builds of its commit
  * show. A beta of X.Y.Z sits on a commit whose package.json is X.Y.Z, so in practice there is no retag: `blocked` says
  * why, and the beta channel gets the newest code again with the next beta after the version bump is merged.
  * `betas` are releaseTags with their sha, newest first; `names` every tag name; `versionAt(sha)` package.json's version
@@ -469,7 +419,7 @@ export function pickStableBeta({ betas, stable = null, regressions = [], now = D
 export function retagAfterStable({ betas, version, sha, names, versionAt = () => null }) {
   const newest = (betas ?? []).find((b) => b.beta !== null)
   if (!newest || newest.sha === sha || compareVersions(newest.version, version) !== 0) return null
-  const next = nextMinor(version)
+  const next = nextPatch(version)
   const at = versionAt(newest.sha)
   if (at !== next) return { blocked: `${newest.tag}'s commit ${newest.sha.slice(0, 8)} carries version ${at ?? 'unknown'}, not ${next}, so it is not tagged again as a beta of ${next}: until the version bump is merged and the next beta is made, beta installs get the stable ${version}.`, from: newest.tag }
   return { tag: `v${next}-beta.${nextBetaNumber(names, next)}`, sha: newest.sha, from: newest.tag }
@@ -477,8 +427,8 @@ export function retagAfterStable({ betas, version, sha, names, versionAt = () =>
 
 /**
  * What Apple's answer to a beta review submission means (scripts/testflight-public.mjs): Apple reviews one build of an
- * app at a time, so ANOTHER_BUILD_IN_REVIEW is 'waiting' (a warning: the build stays in the group and the next nightly
- * run submits it again); another 409/422 is 'done' (submitted or approved already); anything else 'error'.
+ * app at a time, so ANOTHER_BUILD_IN_REVIEW is 'waiting' (a warning: the build stays in the group and the next
+ * promotion submits it again); another 409/422 is 'done' (submitted or approved already); anything else 'error'.
  */
 export function reviewOutcome(status, body = '') {
   if (status !== 409 && status !== 422) return 'error'
@@ -532,7 +482,7 @@ export function chromeChoice({ manifestVersion, last, changed, to, warnings = []
 /**
  * What the Chrome Web Store job does (scripts/chrome-store.mjs), from the store's state (fetchStatus):
  *   beta    upload and submit for review as STAGED_PUBLISH: approved early, it waits there until the stable.
- *           Skipped when this very package is already submitted (same version, same file), so nightly betas do not
+ *           Skipped when this very package is already submitted (same version, same file), so a later beta does not
  *           restart a running review.
  *   stable  publish: the staged version goes live at once; a version still in review is resubmitted to go live on
  *           approval; else upload and submit (goes live on approval).

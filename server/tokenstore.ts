@@ -17,7 +17,7 @@ import { isLoginToken } from './pwmanagers.ts';
 import { resolveClaude } from './claudebin.ts';
 
 // On a computer (not server mode) the same files live under the data folder: Taskdesk's own vaults (pwstore.ts) run
-// there too, for Settings › Keys. A Mac keeps a vault's key in the Keychain instead (vaultKeychain below).
+// there too, for Settings › Passwords and keys › Keys. A Mac keeps a vault's key in the Keychain instead (vaultKeychain below).
 export const secretsDir = () =>
   process.env.TASKDESK_SECRETS_DIR || (process.env.TASKDESK_MODE === 'server' ? '/srv/taskdesk/secrets' : path.join(process.env.TASKDESK_DATA || path.join(os.homedir(), '.taskdesk'), 'secrets'));
 
@@ -150,9 +150,13 @@ export function providerKeyNames(person: string): string[] {
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>]/g;
 export const stripAnsi = (s: string) => s.replace(ANSI, '').replace(/\r/g, '');
 
-/** The token in setup-token's output (the last one), as a server's token helper reads it. */
+/**
+ * The token in setup-token's output (the last one), as a server's token helper reads it. The output comes in pieces,
+ * and a piece can end inside the token: a token counts only once a character that cannot be part of it follows
+ * (setup-token prints a line end after it), so the first part of one is never saved (#2755).
+ */
 export function extractToken(out: string): string | null {
-  const all = stripAnsi(out).match(/sk-ant-oat[0-9]{2}-[A-Za-z0-9_-]{20,}/g);
+  const all = stripAnsi(out).match(/sk-ant-oat[0-9]{2}-[A-Za-z0-9_-]{20,}(?=[^A-Za-z0-9_-])/g);
   return all ? all[all.length - 1] : null;
 }
 

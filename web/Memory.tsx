@@ -1,4 +1,4 @@
-// Settings › Memory (⇧J, ⌘K "Memory"): the person's Taskdesk memory (server/memory.ts, docs/memory.md), one store every
+// Settings › Memory (⌘K "Memory"): the person's Taskdesk memory (server/memory.ts, docs/memory.md), one store every
 // model shares. The mode (Taskdesk memory, each model its own, off), the notes with search, each note inline to read,
 // edit or forget (to the trash, with Undo), the trash, and the import of Claude Code's own memory. No dialogs.
 import { keyAway } from "./surface.tsx";
@@ -6,6 +6,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type MemoryMode, type MemoryNote, type MemoryNoteMeta, type MemoryState, type MemoryType } from "./api.ts";
 import { SetAdvanced, SetGroup, SetRow, SetTitle } from "./Settings.tsx";
 import { isTyping } from "./typing.ts";
+import { fold } from "./find.ts";
+import { parseDay } from "./calendar.ts";
 import { uiLocale, useT } from "./i18n.ts";
 import { Empty, Segmented, Select, Badge, Button, SkeletonRows } from "./ui.tsx";
 import { Input } from "./components/ui/input.tsx";
@@ -24,20 +26,26 @@ const TYPE_TIP: Record<MemoryType, string> = {
   project: "Ongoing work, goals, decisions", // i18n-ignore: translated where shown
   reference: "Where something is: a URL, a dashboard, a ticket", // i18n-ignore: translated where shown
 };
+const upFirst = (t: string) => t.charAt(0).toLocaleUpperCase() + t.slice(1);
 const kb = (b: number) => (b < 1024 ? `${b} B` : `${(b / 1024).toFixed(b < 10240 ? 1 : 0)} KB`);
 
-/** The notes that match the search words (all words, in name, description or type), newest first. */
-export function filterNotes(notes: MemoryNoteMeta[], q: string): MemoryNoteMeta[] {
-  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const hit = (n: MemoryNoteMeta) => words.every((w) => `${n.name} ${n.description} ${n.type ?? ""}`.toLowerCase().includes(w));
-  return notes.filter(hit).sort((a, b) => b.mtimeMs - a.mtimeMs);
+/** The notes that match the search words (all words, in name, description or type) and the type filter, newest first. */
+export function filterNotes(notes: MemoryNoteMeta[], q: string, type: TypeFilter = "all"): MemoryNoteMeta[] {
+  const words = fold(q).split(/\s+/).filter(Boolean);
+  const hit = (n: MemoryNoteMeta) => words.every((w) => fold(`${n.name} ${n.description} ${n.type ?? ""}`).includes(w));
+  return notes.filter((n) => (type === "all" || n.type === type) && hit(n)).sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
+type TypeFilter = MemoryType | "all";
+/** A long list shows this many notes first; "Show more" adds the same again. */
+export const NOTES_PAGE = 12;
 
 export function MemoryPage({ flash }: { flash: (text: string) => void }) {
   const tr = useT();
   const [state, setState] = useState<MemoryState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
+  const [type, setType] = useState<TypeFilter>("all");
+  const [limit, setLimit] = useState(NOTES_PAGE);
   const [open, setOpen] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -67,7 +75,12 @@ export function MemoryPage({ flash }: { flash: (text: string) => void }) {
     window.addEventListener("keydown", on, true);
     return () => window.removeEventListener("keydown", on, true);
   }, []);
-  const shown = useMemo(() => (state ? filterNotes(state.notes, q) : []), [state, q]);
+  const shown = useMemo(() => (state ? filterNotes(state.notes, q, type) : []), [state, q, type]);
+  // A new search or filter starts at the top again.
+  useEffect(() => setLimit(NOTES_PAGE), [q, type]);
+  // The note open stays in view also when it is past the limit (an agent's link, a note just added).
+  const openAt = open ? shown.findIndex((n) => n.name === open) : -1;
+  const visible = shown.slice(0, Math.max(limit, openAt + 1));
 
   const setMode = (m: MemoryMode) =>
     void api
@@ -170,10 +183,23 @@ export function MemoryPage({ flash }: { flash: (text: string) => void }) {
         </SetGroup>
       )}
       <SetGroup
-        title={q ? tr("Notes · {n} of {total}", { n: shown.length, total: state.notes.length }) : tr("Notes")}
+        title={q || type !== "all" ? tr("Notes · {n} of {total}", { n: shown.length, total: state.notes.length }) : tr("Notes")}
         tip={`${l.notes} · ${kb(l.bytes)} · ${tr("index {size}", { size: kb(l.indexBytes) })} · ${state.dir}`}
         actions={<Input ref={searchRef} className="set-input mem-search-input" placeholder={tr("Search notes  /")} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Escape" && (setQ(""), e.currentTarget.blur())} aria-label={tr("Search notes")} spellCheck={false} />}
       >
+        {state.notes.length > NOTES_PAGE && (
+          <div className="mrow mem-filter">
+            <Segmented
+              label={tr("Type")}
+              value={type}
+              onChange={setType}
+              options={[
+                { value: "all" as TypeFilter, label: tr("All"), count: state.notes.length },
+                ...TYPES.map((t) => ({ value: t as TypeFilter, label: upFirst(tr(t)), tip: tr(TYPE_TIP[t]), count: state.notes.filter((n) => n.type === t).length })).filter((o) => o.count > 0),
+              ]}
+            />
+          </div>
+        )}
         {gone && (
           <div className="mrow mem-gone">
             <span>
@@ -186,9 +212,21 @@ export function MemoryPage({ flash }: { flash: (text: string) => void }) {
           </div>
         )}
         {shown.length === 0 && <Empty>{state.notes.length ? tr("No note matches.") : tr("No notes yet. Agents save what you tell them to remember, and the nightly run adds what the day taught.")}</Empty>}
-        {shown.map((n) => (
+        {visible.map((n) => (
           <NoteRow key={n.name} note={n} open={open === n.name} onToggle={() => setOpen(open === n.name ? null : n.name)} onForget={() => forget(n.name)} onSaved={() => void load()} flash={flash} />
         ))}
+        {shown.length > visible.length && (
+          <div className="mrow mem-more">
+            <Button variant="ghost" size="sm" onClick={() => setLimit(visible.length + NOTES_PAGE)}>
+              {tr("Show {n} more", { n: Math.min(NOTES_PAGE, shown.length - visible.length) })}
+            </Button>
+            <span className="muted">{tr("{n} of {total}", { n: visible.length, total: shown.length })}</span>
+            <span className="mrow-fill" />
+            <Button variant="ghost" size="sm" onClick={() => setLimit(shown.length)}>
+              {tr("Show all {n}", { n: shown.length })}
+            </Button>
+          </div>
+        )}
       </SetGroup>
       <SetAdvanced>
         <SetRow label={tr("Import from Claude Code")} tip={tr("Bring in what Claude Code saved in its own memory folders (also runs every 6 hours)")}>
@@ -216,6 +254,10 @@ export function MemoryPage({ flash }: { flash: (text: string) => void }) {
     </>
   );
 }
+
+/** The day a note was last changed: its "updated" day (YYYY-MM-DD) as that calendar day here, not as midnight UTC,
+ *  which shows the day before west of UTC; else the file's time. */
+const noteDay = (note: MemoryNoteMeta) => (note.updated ? (parseDay(note.updated) ?? new Date(note.updated)) : new Date(note.mtimeMs));
 
 /** A note's day, short for a long list: "12 Dec", with the year only when it is not this year. */
 function shortDay(d: Date): string {
@@ -248,7 +290,7 @@ function NoteRow({ note, open, onToggle, onForget, onSaved, flash }: { note: Mem
           <span className="mem-name">{note.name}</span>
           <span className="mem-desc">{note.description}</span>
         </span>
-        <span className="muted mem-date" title={note.updated ?? new Date(note.mtimeMs).toISOString().slice(0, 10)}>{shortDay(note.updated ? new Date(note.updated) : new Date(note.mtimeMs))}</span>
+        <span className="muted mem-date" title={note.updated ?? new Date(note.mtimeMs).toISOString().slice(0, 10)}>{shortDay(noteDay(note))}</span>
       </CollapsibleTrigger>
       <CollapsibleContent>
       {full && !editing && (

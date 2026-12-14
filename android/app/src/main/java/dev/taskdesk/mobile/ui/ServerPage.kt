@@ -1,6 +1,16 @@
 package dev.taskdesk.mobile.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import dev.taskdesk.mobile.api.MeshPage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -44,6 +54,11 @@ import dev.taskdesk.mobile.api.ServerUpdate
 import dev.taskdesk.mobile.api.TrackReport
 import dev.taskdesk.mobile.api.VersionInfo
 import dev.taskdesk.mobile.tr
+import dev.taskdesk.mobile.CareRules
+import dev.taskdesk.mobile.UpdateBefore
+import dev.taskdesk.mobile.UpdateFeed
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.DateFormat
@@ -79,7 +94,7 @@ fun appBuild(context: android.content.Context): Long = runCatching {
     if (android.os.Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong() // i18n-ignore: annotation
 }.getOrDefault(0L)
 
-/** The saved servers for a switcher (Settings › Updates and system, the task list's top bar): their labels (Servers.labels), the
+/** The saved servers for a switcher (Settings › Environments, the task list's top bar): their labels (Servers.labels), the
  *  current one and what a pick does. */
 class ServerChoice(val entries: List<Entry>, val current: String?, val onSwitch: (String) -> Unit, val onAdd: () -> Unit) {
     class Entry(val id: String, val label: String, val host: String)
@@ -109,38 +124,93 @@ private fun ServerRow(e: ServerChoice.Entry, current: Boolean, onSwitch: () -> U
 }
 
 /**
- * Settings › Updates and system (the iPhone's ServerView), in the groups of web/settings.cases.json (SettingsTree.General): the
- * updates first (state, Update now), then the server this phone is connected to (address, the saved servers to switch,
- * add or remove (web/servers.ts), how it is reached, Disconnect: the current one is removed, the next saved one takes
- * over), the update settings (automatic updates and the channel for an admin, the versions), and Help. The words come
- * from ServerInfo (web/serverinfo.ts). In the demo: Leave the demo on top, and Help.
+ * The server's updates for Settings › Maintenance (the iPhone's CareView), in the spec's first two blocks
+ * (SettingsTree.Care): the state with Update now, then Update settings (automatic updates and the channel for an admin,
+ * the versions). Also the One track warning when this app is not on the server's channel. The words come from
+ * ServerInfo (web/serverinfo.ts). `load` reads the state again, `send` asks for an update or a setting.
  */
-@Composable
-fun ServerPage(
-    api: Api, pairing: Pairing, me: Me?, offline: Boolean, onDisconnect: () -> Unit,
-    servers: ServerChoice? = null, onRemove: (String) -> Unit = {}, onTour: () -> Unit = {}, onBack: () -> Unit,
+class ServerUpdates(
+    private val load: suspend () -> ServerState?,
+    private val send: (suspend (Map<String, Any?>) -> ServerUpdate)?,
+    private val scope: kotlinx.coroutines.CoroutineScope,
+    /** GET /api/server-update alone, every 2 s while an update runs (null: the state every 5 s from `load`). */
+    private val poll: (suspend () -> ServerUpdate)? = null,
 ) {
-    val p = LocalPalette.current
-    val scope = rememberCoroutineScope()
-    var state by remember { mutableStateOf<ServerState?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var note by remember { mutableStateOf<Note?>(null) }
-    var disconnecting by remember { mutableStateOf(false) }
-    var removing by remember { mutableStateOf<ServerChoice.Entry?>(null) }
-    var channelOpen by remember { mutableStateOf(false) }
+    var state by mutableStateOf<ServerState?>(null)
+    var busy by mutableStateOf(false)
+    var note by mutableStateOf<Note?>(null)
+    var loaded by mutableStateOf(false)
+    val canAsk: Boolean get() = send != null
+    /** Update now's steps (web/updateprogress.ts): the feed, and since when it runs (ms). */
+    var progress by mutableStateOf<UpdateFeed?>(null)
+    var startedAt by mutableStateOf(0L)
+    private var askedAt = 0.0
+    private var before: UpdateBefore? = null
+    var following by mutableStateOf(false)
+        private set
+    val canFollow: Boolean get() = poll != null
 
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val uri = androidx.compose.ui.platform.LocalUriHandler.current
-    suspend fun load() { state = loadServer(api, appBuild(context), appVersionName(context)) }
-    LaunchedEffect(Unit) { if (!pairing.isDemo) load() }
-    // Follow an update while it runs.
-    val running = state?.update?.let { it.pending == true || it.state == "updating" || it.state == "waiting" } == true
-    LaunchedEffect(running) { while (running) { delay(5000); load() } }
+    /** Update now: the steps show at once; the server's answer says where it stood, then it is read every 2 s. */
+    fun updateNow() = scope.launch {
+        val s = send ?: return@launch
+        askedAt = System.currentTimeMillis().toDouble()
+        before = null
+        startedAt = System.currentTimeMillis()
+        progress = UpdateFeed("server", "starting")
+        busy = true
+        runCatching { s(mapOf("now" to true)) }
+            .onSuccess { u ->
+                state = (state ?: ServerState()).copy(update = u.copy(version = u.version ?: state?.update?.version))
+                before = CareRules.serverBefore(u)
+                busy = false
+                follow()
+            }
+            .onFailure { busy = false; progress = UpdateFeed("server", "failed", message = it.message ?: tr("Did not work")) }
+    }
+
+    /** An update that runs without an ask from here (another device, the timer): its steps too. */
+    fun followRunning() {
+        if (following || poll == null) return
+        askedAt = System.currentTimeMillis().toDouble()
+        before = null
+        startedAt = System.currentTimeMillis()
+        follow()
+    }
+
+    private fun follow() {
+        val p = poll ?: return
+        if (following) return
+        following = true
+        scope.launch {
+            try {
+                while (true) {
+                    val f = runCatching { p() }.fold(
+                        { u -> state = (state ?: ServerState()).copy(update = u.copy(version = u.version ?: state?.update?.version)); CareRules.serverFeed(u, askedAt, false, before) },
+                        // The service restarts during the install: unreachable for a moment.
+                        { CareRules.serverFeed(null, askedAt, progress?.phase in setOf("installing", "restarting")) },
+                    )
+                    val over = System.currentTimeMillis() - askedAt > 30 * 60_000
+                    progress = if (over && !CareRules.ended(f)) null else f
+                    if (CareRules.ended(f) || over) {
+                        if (f.phase != "failed") { delay(2000); if (progress == f) progress = null }
+                        reload()
+                        return@launch
+                    }
+                    delay(2000)
+                }
+            } finally {
+                following = false
+            }
+        }
+    }
+
+    suspend fun reload() { load()?.let { state = it }; loaded = true }
 
     fun ask(body: Map<String, Any?>, done: String) = scope.launch {
+        val s = send ?: return@launch
         busy = true
         val pickedChannel = body["channel"] as? String
-        runCatching { api.askServerUpdate(body) }
+        runCatching { s(body) }
             .onSuccess { u ->
                 val merged = u.copy(
                     version = u.version ?: state?.update?.version,
@@ -153,146 +223,292 @@ fun ServerPage(
             .onFailure { note = Note(false, it.message ?: tr("Did not work")) }
         busy = false
         delay(1500)
-        load()
+        reload()
     }
+}
 
-    val s = state
-    val isServer = s?.isServer ?: (me?.multiplayer == true)
-    val g = SettingsTree.General
-    Page(tr(SettingsTree.section("general").key), onBack) {
-        // Transition banner while the pairing is over Tailscale; remove with the Tailscale code (TAS-298).
-        ServerInfo.tailscaleNotice(pairing.overTailscale)?.let { t -> item { TailscaleNote(t) } }
-        note?.let { n -> item { NoteRow(n) } }
+/** The server's updates, loaded when the page opens and followed while an update runs. null `load`: the demo. */
+@Composable
+fun rememberServerUpdates(load: (suspend () -> ServerState?)?, send: (suspend (Map<String, Any?>) -> ServerUpdate)?, poll: (suspend () -> ServerUpdate)? = null): ServerUpdates? {
+    val scope = rememberCoroutineScope()
+    val u = remember { load?.let { ServerUpdates(it, send, scope, poll) } } ?: return null
+    LaunchedEffect(Unit) { u.reload() }
+    val running = u.state?.update?.let { it.pending == true || it.state == "updating" || it.state == "waiting" } == true
+    // An update that runs: its steps, read every 2 s (or the state every 5 s without the poll).
+    LaunchedEffect(running, u.following) {
+        if (running && u.canFollow) u.followRunning() else while (running && !u.canFollow) { delay(5000); u.reload() }
+    }
+    return u
+}
 
-        if (pairing.isDemo) {
-            item { Spacer8() }
-            item { Plain(tr("The demo: sample tasks, nothing runs.")) }
-            item { SettingsRow(tr("Leave the demo"), danger = true, chevron = false, onClick = onDisconnect) }
-            item { SetFoot(tr("To use your own Taskdesk, leave the demo and connect to it with a code from Taskdesk on your computer.")) }
-            item { Head(tr(g.HELP)) }
-            item { SettingsRow(tr(g.PRIVACY), chevron = false, onClick = { openPrivacy(context) }) }
-            return@Page
-        }
-
-        // SERVER = DESKTOP = MOBILE: this app is not on the server's channel.
-        s?.track?.takeIf { it.mismatch }?.let { t ->
-            item { Head(tr("One track")) }
-            item { Plain(t.warning ?: tr("This app is not on the server's channel.")) }
-            t.actions.forEach { a ->
-                if (a.kind == "switch" && a.channel != null) item {
-                    SettingsRow(a.label, chevron = false, enabled = !busy && !offline && s?.update?.admin == true) {
-                        ask(mapOf("channel" to a.channel), tr("Channel: {name}. The server and the desktop app follow it from the next check.", "name" to ServerInfo.channelName(a.channel)))
-                    }
-                } else if (a.url != null) item { SettingsRow(a.label) { runCatching { uri.openUri(a.url) } } }
-            }
-            item { SetFoot(if (s?.update?.admin == true) tr("Server, desktop app and phone app belong on the same channel.") else tr("Server, desktop app and phone app belong on the same channel. Only an admin can switch the server and the desktop app.")) }
-        }
-
-        // Updates first, without a header.
-        val u = s?.update
-        val v = u?.version ?: s?.version
-        item { Spacer8() }
-        if (s == null) item { CircularProgressIndicator(Modifier.padding(16.dp).size(20.dp), strokeWidth = 2.dp) }
-        else {
-            item { InfoRow(tr(g.UPDATES), u?.let { ServerInfo.updateLabel(it)?.text } ?: ServerInfo.behindLabel(v?.behind?.commits) ?: tr("Up to date")) }
-            if (u != null) {
-                if (u.state == "waiting") item { InfoRow(tr("Why it waits"), waitLine(u)) }
-                if (u.state == "failed" && !u.message.isNullOrEmpty()) item { Plain(u.message) }
-                u.checkedAt?.let { at -> item { InfoRow(tr("Last check"), DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(at.toLong()))) } }
-                if (u.installed) item {
-                    SettingsRow(
-                        if (u.state == "waiting") tr("Update now, tasks resume") else tr("Update now"),
-                        value = if (busy) "…" else null, chevron = false,
-                        enabled = !busy && !offline && u.pending != true && u.state != "updating",
-                    ) { ask(mapOf("now" to true), tr("Update started. Working tasks resume after the restart.")) }
+/** Update now's steps, like the web's update panel (web/UpdateProgress.tsx): the steps, a progress bar, what happens now
+ *  and how long it runs. "Updated" and "Up to date" go after 2 s; a failure stays until closed. */
+internal fun LazyListScope.progressBlock(up: ServerUpdates, offline: Boolean) {
+    val f = up.progress ?: return
+    val v = CareRules.updateView(f)
+    item { Head(tr("Update progress")) }
+    item {
+        val p = LocalPalette.current
+        val color = when (v.tone) { "failed" -> p.danger; "done" -> p.live; else -> p.info }
+        var now by remember { mutableStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(v.tone) { while (v.tone == "busy") { delay(1000); now = System.currentTimeMillis() } }
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(v.title, color = p.ink, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                if (v.tone == "busy") {
+                    val sec = ((now - up.startedAt) / 1000).coerceAtLeast(0)
+                    Text(String.format(java.util.Locale.ROOT, "%d:%02d", sec / 60, sec % 60), color = p.inkFaint, style = MaterialTheme.typography.bodySmall) // i18n-ignore: a time
                 }
-                if (!u.installed) item { SetFoot(tr("Automatic updates are not set up on this server yet. Once as root on the server: sudo /opt/taskdesk-deploy/scripts/update-server.sh. After that every update goes through Taskdesk.")) }
             }
-        }
-
-        item { Head(tr(g.SERVER)) }
-        item { InfoRow(tr(g.ADDRESS), pairing.mesh?.let { pairing.host } ?: "${pairing.host}:${pairing.port}") }
-        // The servers this phone is connected to: tap one to switch, add another, remove one.
-        if (servers != null) {
-            item { Text(tr(g.YOUR_SERVERS), color = p.ink, modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp)) }
-            servers.entries.forEach { e -> item(key = "server:" + e.id) { ServerRow(e, e.id == servers.current, onSwitch = { servers.onSwitch(e.id) }, onRemove = { removing = e }) } }
-            item { SettingsRow(tr("Add server")) { servers.onAdd() } }
-        }
-        item { InfoRow(tr("Connected via"), ServerInfo.connectionWord(pairing.mesh != null)) }
-        item { InfoRow(tr("Status"), if (offline) tr("Offline (view only)") else tr("Connected")) }
-        val more = (servers?.entries?.size ?: 0) > 1
-        item { SettingsRow(if (isServer) tr("Disconnect from the server") else tr("Disconnect from Taskdesk"), danger = true, chevron = false) { disconnecting = true } }
-        item {
-            SetFoot(
-                listOf(
-                    if (pairing.mesh != null) tr("Reached over the Taskdesk network, through the app's own connection.")
-                    else tr("Reached over Tailscale: keep it on, on this phone and where Taskdesk runs."),
-                    if (more) tr("Tap a server to switch to it. Disconnect: this phone forgets this server and goes on with the next one.")
-                    else tr("Disconnect: this phone forgets it. Your tasks stay where they are."),
-                ).joinToString(" "),
+            Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                v.steps.forEachIndexed { i, s ->
+                    if (i > 0) Text("›", color = p.inkFaint, style = MaterialTheme.typography.labelSmall) // i18n-ignore: a mark
+                    Text(s.label, style = MaterialTheme.typography.labelMedium, fontWeight = if (s.state == "now") FontWeight.SemiBold else null, color = when (s.state) { "todo" -> p.inkFaint; "now" -> color; else -> p.ink })
+                }
+            }
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { (v.percent / 100).toFloat() },
+                color = color,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp).semantics { contentDescription = tr("Update progress") },
             )
+            Text(v.line, color = p.ink)
+            v.detail?.takeIf { it.isNotEmpty() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = p.inkFaint) }
         }
+    }
+    if (v.tone == "failed") {
+        item { SettingsRow(tr("Try again"), chevron = false, enabled = !offline && up.canAsk) { up.updateNow() } }
+        item { SettingsRow(tr("Close"), chevron = false) { up.progress = null } }
+    }
+}
 
-        val canSwitch = ServerInfo.canSwitchChannel(u)
-        if (v?.commit != null || u?.installed == true) {
-            item { Head(tr(g.UPDATE_SETTINGS)) }
-            if (u != null && u.admin == true && u.installed) {
-                item {
-                    SwitchRow(tr("Update automatically"), null, u.auto != false, !busy && !offline) { on ->
-                        ask(mapOf("auto" to on), if (on) tr("Automatic updates on") else tr("Automatic updates paused (Update now still works)"))
+/** One track: this app is not on the server's channel (SERVER = DESKTOP = MOBILE), with the ways to fix it. */
+internal fun LazyListScope.trackBlock(up: ServerUpdates, offline: Boolean) {
+    val s = up.state ?: return
+    val t = s.track?.takeIf { it.mismatch } ?: return
+    item { Head(tr("One track")) }
+    item { Plain(t.warning ?: tr("This app is not on the server's channel.")) }
+    t.actions.forEach { a ->
+        if (a.kind == "switch" && a.channel != null) item {
+            SettingsRow(a.label, chevron = false, enabled = !up.busy && !offline && s.update?.admin == true) {
+                up.ask(mapOf("channel" to a.channel), tr("Channel: {name}. The server and the desktop app follow it from the next check.", "name" to ServerInfo.channelName(a.channel)))
+            }
+        } else if (a.url != null) item {
+            val uri = androidx.compose.ui.platform.LocalUriHandler.current
+            SettingsRow(a.label) { runCatching { uri.openUri(a.url) } }
+        }
+    }
+    item { SetFoot(if (s.update?.admin == true) tr("Server, desktop app and phone app belong on the same channel.") else tr("Server, desktop app and phone app belong on the same channel. Only an admin can switch the server and the desktop app.")) }
+}
+
+/** Updates, the first block of Maintenance: the state, why it waits, the last check and Update now. `fallback`: the
+ *  care status's line while the server's own state is not there (a single computer answers no /api/server-update). */
+internal fun LazyListScope.updatesBlock(up: ServerUpdates, offline: Boolean, fallback: String?) {
+    val s = up.state
+    val u = s?.update
+    val v = u?.version ?: s?.version
+    item { Spacer8() }
+    if (s == null) {
+        item { if (fallback != null) InfoRow(tr(SettingsTree.Care.UPDATES), fallback) else if (!up.loaded) CircularProgressIndicator(Modifier.padding(16.dp).size(20.dp), strokeWidth = 2.dp) }
+        return
+    }
+    item { InfoRow(tr(SettingsTree.Care.UPDATES), u?.let { ServerInfo.updateLabel(it)?.text } ?: ServerInfo.behindLabel(v?.behind?.commits) ?: fallback ?: tr("Up to date")) }
+    if (u == null) return
+    if (u.state == "waiting") item { InfoRow(tr("Why it waits"), waitLine(u)) }
+    if (u.state == "failed" && !u.message.isNullOrEmpty()) item { Plain(u.message) }
+    u.checkedAt?.let { at -> item { InfoRow(tr("Last check"), DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(at.toLong()))) } }
+    if (u.installed && up.canAsk) item {
+        SettingsRow(
+            if (u.state == "waiting") tr("Update now, tasks resume") else tr("Update now"),
+            value = if (up.busy) "…" else null, chevron = false,
+            enabled = !up.busy && !offline && u.pending != true && u.state != "updating" && (up.progress?.let { CareRules.ended(it) } ?: true),
+        ) { if (up.canFollow) up.updateNow() else up.ask(mapOf("now" to true), tr("Update started. Working tasks resume after the restart.")) }
+    }
+    if (!u.installed) item { SetFoot(tr("Automatic updates are not set up on this server yet. Once as root on the server: sudo /opt/taskdesk-deploy/scripts/update-server.sh. After that every update goes through Taskdesk.")) }
+}
+
+/** Update settings: automatic updates and the channel (an admin changes them), the versions of the server and this app. */
+internal fun LazyListScope.updateSettingsBlock(up: ServerUpdates, offline: Boolean) {
+    val s = up.state ?: return
+    val u = s.update
+    val v = u?.version ?: s.version
+    val canSwitch = ServerInfo.canSwitchChannel(u)
+    if (v?.commit == null && u?.installed != true) return
+    item { Head(tr(SettingsTree.Care.UPDATE_SETTINGS)) }
+    if (u != null && u.admin == true && u.installed && up.canAsk) {
+        item {
+            SwitchRow(tr("Update automatically"), null, u.auto != false, !up.busy && !offline) { on ->
+                up.ask(mapOf("auto" to on), if (on) tr("Automatic updates on") else tr("Automatic updates paused (Update now still works)"))
+            }
+        }
+        item {
+            val p = LocalPalette.current
+            var channelOpen by remember { mutableStateOf(false) }
+            val currentChannel = ServerInfo.channelId(u.channel)
+            Box {
+                SettingsRow(tr("Channel"), value = ServerInfo.channelName(u.channel), enabled = !up.busy && !offline) { channelOpen = true }
+                DropdownMenu(channelOpen, onDismissRequest = { channelOpen = false }, modifier = Modifier.align(Alignment.TopEnd)) {
+                    ServerInfo.channels.forEach { (id, label, tip) ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(label, fontWeight = if (id == currentChannel) FontWeight.SemiBold else null)
+                                    Text(tip, style = MaterialTheme.typography.bodySmall, color = p.inkFaint)
+                                }
+                            },
+                            onClick = {
+                                channelOpen = false
+                                if (id != currentChannel) up.ask(mapOf("channel" to id), tr("Channel: {name}. The server follows it from the next check.", "name" to label))
+                            },
+                        )
                     }
                 }
-                item {
-                    val currentChannel = ServerInfo.channelId(u.channel)
-                    Box {
-                        SettingsRow(tr("Channel"), value = ServerInfo.channelName(u.channel), enabled = !busy && !offline) { channelOpen = true }
-                        DropdownMenu(channelOpen, onDismissRequest = { channelOpen = false }, modifier = Modifier.align(Alignment.TopEnd)) {
-                            ServerInfo.channels.forEach { (id, label, tip) ->
-                                DropdownMenuItem(
-                                    text = {
-                                        androidx.compose.foundation.layout.Column {
-                                            Text(label, fontWeight = if (id == currentChannel) FontWeight.SemiBold else null)
-                                            Text(tip, style = androidx.compose.material3.MaterialTheme.typography.bodySmall, color = p.inkFaint)
-                                        }
-                                    },
-                                    onClick = {
-                                        channelOpen = false
-                                        if (id != currentChannel) ask(mapOf("channel" to id), tr("Channel: {name}. The server follows it from the next check.", "name" to label))
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            } else if (u?.installed == true) {
-                item { InfoRow(tr("Automatic updates"), (if (u.auto == false) tr("Paused") else tr("Automatic")) + " · " + ServerInfo.channelName(u.channel)) }
-            }
-            if (v?.commit != null) {
-                item { InfoRow(tr("Running"), (ServerInfo.serverVersion(v.version, v.commit) ?: v.commit.take(7)) + (v.at?.let { " · " + DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it.toLong())) } ?: "")) }
-                appVersionLabel(context)?.let { a -> item { InfoRow(tr("This app"), a) } }
-                // When the person can switch the channel above, no second display-only Channel row (#1325).
-                if (!canSwitch && u?.installed != true) item { InfoRow(tr("Channel"), ServerInfo.channelName(u?.channel ?: v.channel)) }
-                item { InfoRow(tr("Newest"), ServerInfo.behindLabel(v.behind?.commits) ?: tr("Up to date")) }
-            }
-            if (u != null && u.installed) item {
-                SetFoot(
-                    if (u.admin == true) tr("Checks every 5 minutes; a restart waits up to 10 minutes for no working task.") + " " +
-                        (ServerInfo.channels.firstOrNull { it.first == ServerInfo.channelId(u.channel) }?.third ?: "")
-                    else u.admins?.takeIf { it.isNotEmpty() }?.let { tr("{names} can change the channel and automatic updates.", "names" to it.joinToString(", ")) } ?: tr("An admin of the server can change the channel and automatic updates."),
-                )
             }
         }
+    } else if (u?.installed == true) {
+        item { InfoRow(tr("Automatic updates"), (if (u.auto == false) tr("Paused") else tr("Automatic")) + " · " + ServerInfo.channelName(u.channel)) }
+    }
+    if (v?.commit != null) {
+        item { InfoRow(tr("Running"), (ServerInfo.serverVersion(v.version, v.commit) ?: v.commit.take(7)) + (v.at?.let { " · " + DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it.toLong())) } ?: "")) }
+        item { appVersionLabel(androidx.compose.ui.platform.LocalContext.current)?.let { a -> InfoRow(tr("This app"), a) } }
+        // When the person can switch the channel above, no second display-only Channel row (#1325).
+        if (!canSwitch && u?.installed != true) item { InfoRow(tr("Channel"), ServerInfo.channelName(u?.channel ?: v.channel)) }
+        item { InfoRow(tr("Newest"), ServerInfo.behindLabel(v.behind?.commits) ?: tr("Up to date")) }
+    }
+    if (u != null && u.installed) item {
+        SetFoot(
+            if (u.admin == true) tr("Checks every 5 minutes; a restart waits up to 10 minutes for no working task.") + " " +
+                (ServerInfo.channels.firstOrNull { it.first == ServerInfo.channelId(u.channel) }?.third ?: "")
+            else u.admins?.takeIf { it.isNotEmpty() }?.let { tr("{names} can change the channel and automatic updates.", "names" to it.joinToString(", ")) } ?: tr("An admin of the server can change the channel and automatic updates."),
+        )
+    }
+}
 
-        item { Head(tr(g.HELP)) }
-        // The server's welcome tour again (its name, use, model and GitHub steps, then the setup).
-        item { SettingsRow(tr(g.WELCOME_TOUR), value = tr("Start##verb"), chevron = false, onClick = onTour) }
-        item { SettingsRow(tr(g.PRIVACY), chevron = false, onClick = { openPrivacy(context) }) }
+/**
+ * The network blocks at the end of Settings › Environments (DevicesScreen; the web's NetworkPage in web/Network.tsx, the
+ * iPhone's NetworkSections), in the groups of web/settings.cases.json (SettingsTree.Places): the Taskdesk network (a
+ * one-time code for another phone, a QR code, or a computer, text to paste into the desktop app; only the person makes a
+ * code; the code shows right below; while the network is off, Add a phone shows the person's own Tailscale pairing link
+ * as a QR code, GET /api/mobile/pair), the Connection (the server this phone is connected to: address, the saved servers
+ * to switch, add or remove (web/servers.ts), how it is reached, Disconnect: the current one is removed, the next saved
+ * one takes over) and Shared links under Advanced, folded like the web's. In the demo only Leave the demo.
+ * The state lives here (`rememberNetworkBlocks`), so a code survives scrolling; `networkBlocks` puts the items into the
+ * page's list and `NetworkDialogs` shows its questions.
+ */
+class NetworkBlocks internal constructor(private val api: Api, private val scope: kotlinx.coroutines.CoroutineScope) {
+    /** The server's own word (GET /api/version): a shared server, not a single computer; null: not known yet. */
+    var isServerNow by mutableStateOf<Boolean?>(null)
+    var disconnecting by mutableStateOf(false)
+    var removing by mutableStateOf<ServerChoice.Entry?>(null)
+    var mesh by mutableStateOf<MeshPage?>(null)
+    internal var join by mutableStateOf<MeshJoinCode?>(null)
+    var error by mutableStateOf<String?>(null)
+    var busy by mutableStateOf(false)
+    var copied by mutableStateOf(false)
+    /** Advanced (Shared links): folded, like the web's. */
+    var advanced by mutableStateOf(false)
+
+    suspend fun loadMesh() { runCatching { api.mesh() }.onSuccess { mesh = it; error = null }.onFailure { error = it.message } }
+
+    /** Add a phone while the Taskdesk network is off: the QR code of the person's own Tailscale pairing link. */
+    fun pairPhone() = scope.launch {
+        busy = true
+        runCatching { api.mobilePair() }
+            .onSuccess { r ->
+                if (r.url != null) { join = MeshJoinCode("pair", r.url, null); copied = false; error = null }
+                else error = tr("Tailscale is not running on this server, so the phone cannot reach it.")
+            }
+            .onFailure { error = it.message }
+        busy = false
     }
 
-    removing?.let { e ->
+    fun add(kind: String) = scope.launch {
+        busy = true
+        runCatching { api.meshJoin(kind) }
+            .onSuccess { join = MeshJoinCode(kind, it.code, runCatching { java.time.Instant.parse(it.expires) }.getOrNull()); copied = false; error = null }
+            .onFailure { error = it.message }
+        busy = false
+    }
+}
+
+/** The network blocks' state for this pairing: loads the server's kind and the Taskdesk network, and while a code is
+ *  shown reads the network again (a new device shows up on Environments once it joined; the code stays until Done). */
+@Composable
+fun rememberNetworkBlocks(api: Api, pairing: Pairing): NetworkBlocks {
+    val scope = rememberCoroutineScope()
+    val b = remember(pairing.host, pairing.port) { NetworkBlocks(api, scope) }
+    LaunchedEffect(b) {
+        if (pairing.isDemo) return@LaunchedEffect
+        launch { b.isServerNow = runCatching { api.version() }.getOrNull()?.let { it.mode != "mac" } }
+        launch { b.loadMesh() }
+    }
+    LaunchedEffect(b.join) { while (b.join != null) { delay(4000); b.loadMesh() } }
+    return b
+}
+
+/** The invite from the Add menu, shown above the map while it is active. */
+internal fun LazyListScope.networkInvite(b: NetworkBlocks) {
+    // The code (or an error) right below the buttons, where the tap was.
+    b.error?.let { e -> item { Text(e, color = LocalPalette.current.danger, modifier = Modifier.padding(16.dp)) } }
+    b.join?.let { j ->
+        val forPhone = j.kind == "phone" || j.kind == "pair"
+        item { Head(if (forPhone) tr("Scan it with the other phone's Taskdesk app") else tr("Paste it into the desktop app on the computer")) }
+        item {
+            val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            Panel {
+                if (forPhone) {
+                    val qr = remember(j.code) { qrBitmap(j.code) }
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Image(qr.asImageBitmap(), tr("Invite link for the Taskdesk network"), Modifier.size(240.dp), filterQuality = FilterQuality.None)
+                    }
+                } else {
+                    Text(j.code, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, maxLines = 4)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { clipboard.setText(AnnotatedString(j.code)); b.copied = true }, modifier = Modifier.weight(1f)) { Text(if (b.copied) tr("Copied") else tr("Copy the code")) }
+                        OutlinedButton(onClick = {
+                            val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, j.code)
+                            ctx.startActivity(android.content.Intent.createChooser(send, tr("Send it to the computer")))
+                        }) { Text(tr("Send")) }
+                    }
+                }
+                TextButton(onClick = { b.join = null; b.copied = false }) { Text(tr("Done")) }
+            }
+        }
+        // The Tailscale pairing link does not expire: it is this phone's own sign-in.
+        if (j.kind == "pair") item { Foot(tr("The other phone needs Tailscale on, signed in to the same tailnet. Keep it private: whoever scans it acts as you.")) }
+        else item {
+            val until = j.expires?.let { java.time.format.DateTimeFormatter.ofPattern("HH:mm").withZone(java.time.ZoneId.systemDefault()).format(it) }
+            Foot((if (until != null) tr("Valid once, until {time}. Keep it private: whoever uses it acts as you.", "time" to until) else tr("Valid once. Keep it private: whoever uses it acts as you.")) + if (j.kind == "phone") "" else " " + tr("On the computer: the desktop app's start page, or its menu File › Server › Add Server…"))
+        }
+    }
+
+}
+
+internal fun LazyListScope.networkAdvanced(b: NetworkBlocks, api: Api, pairing: Pairing, onDisconnect: () -> Unit) {
+    if (pairing.isDemo) {
+        item { SettingsRow(tr("Leave the demo"), danger = true, chevron = false, onClick = onDisconnect) }
+        return
+    }
+
+    // Advanced: Shared links, folded like the web's (CarePage's fold).
+    item {
+        Row(Modifier.fillMaxWidth().clickable { b.advanced = !b.advanced }, verticalAlignment = Alignment.CenterVertically) {
+            Head(tr("Advanced"))
+            Text(if (b.advanced) "▾" else "▸", color = LocalPalette.current.inkFaint, modifier = Modifier.padding(start = 6.dp, top = 18.dp)) // i18n-ignore: a fold mark
+        }
+    }
+    if (b.advanced) sharedLinksBlock(api)
+}
+
+/** The network blocks' questions: remove a saved server, disconnect from the current one. */
+@Composable
+internal fun NetworkDialogs(b: NetworkBlocks, me: Me?, onDisconnect: () -> Unit, servers: ServerChoice?, onRemove: (String) -> Unit) {
+    val p = LocalPalette.current
+    val isServer = b.isServerNow ?: (me?.multiplayer == true)
+    b.removing?.let { e ->
         val last = (servers?.entries?.size ?: 1) <= 1
         AlertDialog(
-            onDismissRequest = { removing = null },
+            onDismissRequest = { b.removing = null },
             title = { Text(tr("Remove {name}?", "name" to e.label)) },
             text = {
                 Text(
@@ -301,19 +517,22 @@ fun ServerPage(
                     else tr("Your tasks stay on the server. This phone forgets it; connect again any time."),
                 )
             },
-            confirmButton = { TextButton(onClick = { removing = null; if (last) onDisconnect() else onRemove(e.id) }) { Text(tr("Remove"), color = p.danger) } },
-            dismissButton = { TextButton(onClick = { removing = null }) { Text(tr("Cancel")) } },
+            confirmButton = { TextButton(onClick = { b.removing = null; if (last) onDisconnect() else onRemove(e.id) }) { Text(tr("Remove"), color = p.danger) } },
+            dismissButton = { TextButton(onClick = { b.removing = null }) { Text(tr("Cancel")) } },
         )
     }
 
-    if (disconnecting) AlertDialog(
-        onDismissRequest = { disconnecting = false },
+    if (b.disconnecting) AlertDialog(
+        onDismissRequest = { b.disconnecting = false },
         title = { Text(if (isServer) tr("Disconnect from the server?") else tr("Disconnect from Taskdesk?")) },
         text = { Text(if (isServer) tr("Your tasks stay on the server. Connect this phone again, or to another server, any time.") else tr("Your tasks stay in Taskdesk. Connect this phone again, or to another server, any time.")) },
-        confirmButton = { TextButton(onClick = { disconnecting = false; onDisconnect() }) { Text(tr("Disconnect"), color = p.danger) } },
-        dismissButton = { TextButton(onClick = { disconnecting = false }) { Text(tr("Cancel")) } },
+        confirmButton = { TextButton(onClick = { b.disconnecting = false; onDisconnect() }) { Text(tr("Disconnect"), color = p.danger) } },
+        dismissButton = { TextButton(onClick = { b.disconnecting = false }) { Text(tr("Cancel")) } },
     )
 }
+
+/** A one-time code of the Taskdesk network on screen: for a phone (a QR code) or a computer (text), until when. */
+internal data class MeshJoinCode(val kind: String, val code: String, val expires: java.time.Instant?)
 
 private fun waitLine(u: ServerUpdate): String {
     var s = u.working?.let { if (it == 1) tr("1 task works") else tr("{n} tasks work", "n" to it) } ?: tr("Waits for no task working")

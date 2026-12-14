@@ -12,6 +12,18 @@ const IS_MAC = isMacLike();
 /** ⌘ on the Mac, Ctrl elsewhere: the key that holds an app shortcut (⌘K / Ctrl+K). */
 export const modKey = (e: { metaKey: boolean; ctrlKey: boolean }, mac = IS_MAC) => (mac ? e.metaKey : e.ctrlKey);
 
+/**
+ * A character typed with AltGr, which Windows reports with Ctrl and Alt held: "\\", "@" or "€" on a German keyboard,
+ * "ą" on a Polish one. It is text, not a Ctrl shortcut. Ctrl+Alt with a plain letter or digit stays a shortcut.
+ */
+export function altGrText(e: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; getModifierState?: (k: string) => boolean }, mac = IS_MAC): boolean {
+  if (mac || e.metaKey || e.key.length !== 1) return false;
+  return !!e.getModifierState?.('AltGraph') || (e.ctrlKey && e.altKey && !/^[a-z0-9]$/i.test(e.key));
+}
+
+/** ⌘\\ (Ctrl+\\), the right panel. Not with Alt: on Windows, AltGr+ß types "\\" on a German keyboard as Ctrl+Alt+"\\". */
+export const isPanelKey = (e: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean }, mac = IS_MAC) => modKey(e, mac) && !e.altKey && e.key === '\\';
+
 const NAME: Record<string, string> = { '⌃': 'Ctrl', '⌘': 'Ctrl', '⌥': 'Alt', '⇧': 'Shift' };
 const ORDER = ['Ctrl', 'Alt', 'Shift'];
 
@@ -34,6 +46,9 @@ export function keyText(text: string, mac = IS_MAC): string {
 }
 
 const ATTRS = ['data-tip', 'title', 'aria-label', 'placeholder'];
+const MAC_KEY = /[⌃⌘⌥⇧]/;
+/** Text that is the person's or an agent's own (Markdown, code, fields): never translated. */
+const SKIP = '.md, .markdown, pre, code, textarea, [contenteditable]';
 
 function fixAttrs(el: Element) {
   for (const a of ATTRS) {
@@ -76,19 +91,28 @@ function fixTree(root: Element) {
  */
 export function localizeKeys(root: Element = document.body, mac = IS_MAC): () => void {
   if (mac || typeof MutationObserver === 'undefined') return () => {};
-  const skip = (n: Node) => !!(n instanceof Element ? n : n.parentElement)?.closest('.md, .markdown, pre, code, textarea, [contenteditable]');
+  const skip = (n: Node) => !!(n instanceof Element ? n : n.parentElement)?.closest(SKIP);
   fixTree(root);
+  // Cheap tests first: most records (streamed chat text, React's attribute updates) carry no Mac key symbol at all, and
+  // a parent with many added children is looked up once per batch, not once per child.
   const obs = new MutationObserver((list) => {
+    const skipped = new Map<Node, boolean>();
+    const skipOf = (n: Node) => {
+      let v = skipped.get(n);
+      if (v === undefined) skipped.set(n, (v = skip(n)));
+      return v;
+    };
     for (const m of list) {
-      if (skip(m.target)) continue;
-      if (m.type === 'attributes') fixAttrs(m.target as Element);
-      else if (m.type === 'characterData') {
-        if (inKbd(m.target)) fixText(m.target as Text);
-      } else {
+      if (m.type === 'attributes') {
+        const v = (m.target as Element).getAttribute(m.attributeName ?? '');
+        if (v && MAC_KEY.test(v) && !skipOf(m.target)) fixAttrs(m.target as Element);
+      } else if (m.type === 'characterData') {
+        if (MAC_KEY.test((m.target as Text).data) && inKbd(m.target) && !skipOf(m.target)) fixText(m.target as Text);
+      } else if (m.addedNodes.length && !skipOf(m.target)) {
         for (const n of m.addedNodes) {
           if (n instanceof Element) {
-            if (!skip(n)) fixTree(n);
-          } else if (n instanceof Text && inKbd(n)) fixText(n);
+            if (!n.matches(SKIP)) fixTree(n);
+          } else if (n instanceof Text && MAC_KEY.test(n.data) && inKbd(n)) fixText(n);
         }
       }
     }

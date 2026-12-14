@@ -9,6 +9,14 @@ test("parseAddrs keeps quoted commas and bare addresses", () => {
   ]);
 });
 
+test("parseAddrs reads a quoted name with escaped quotes (a nickname)", () => {
+  assert.deepEqual(parseAddrs(String.raw`"Robert \"Bob\" Smith" <bob@example.com>, Jane <jane@example.com>`), [
+    { name: 'Robert "Bob" Smith', email: "bob@example.com" },
+    { name: "Jane", email: "jane@example.com" },
+  ]);
+  assert.deepEqual(parseAddrs('"Jane <jane@example.com>'), [{ name: "Jane", email: "jane@example.com" }]);
+});
+
 test("recipientsLine: first names, me last, like Superhuman", () => {
   const to = '"Stecher, Stefanie - LBV-Unternehmensberatungsdienste" <s@example.com>, Reiner Oslislo <r@example.com>';
   assert.equal(recipientsLine(to, "Me Person <me@example.com>", ["me@example.com"], "Me"), "Stefanie, Reiner & Me");
@@ -47,6 +55,13 @@ test("linkify: Outlook mailto mentions become names, URLs and addresses links", 
   ]);
   assert.equal(s.map((x) => x.text).join(""), "Hallo @Jakob Hölterhoff und see https://example.com/x. or a@example.com");
   assert.deepEqual(linkify("Click here<https://example.com>").map((x) => x.text), ["Click ", "here"]);
+});
+
+test("linkify: brackets that belong to an address stay in it, the ones around it do not", () => {
+  const links = (text: string) => linkify(text).filter((x) => x.href).map((x) => x.href);
+  const wiki = "https://en.wikipedia.org/wiki/Mercury_(planet)";
+  for (const text of [wiki, `See ${wiki}.`, `(see ${wiki})`]) assert.deepEqual(links(text), [wiki], text);
+  assert.deepEqual(links("(https://example.com/x)"), ["https://example.com/x"]);
 });
 
 test("replyRecipients: Reply goes to the sender, Reply all adds the others, never me", () => {

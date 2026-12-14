@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { child, find, findAll, kids, parseXml, rels, Zip, type XmlNode } from './officezip.ts';
+import { chartSvg, readChart } from './pptxchart.ts';
 
 export const LIB_SEGMENT = '_taskdesk/';
 
@@ -115,7 +116,8 @@ function libDir(pkg: string): string | null {
 /** The file of a viewer library a page may load (`pdfjs/build/pdf.min.mjs`), or null for anything else. */
 export function libFile(rel: string): string | null {
   const i = rel.indexOf('/');
-  const lib = i > 0 ? LIBS[rel.slice(0, i)] : undefined;
+  const name = i > 0 ? rel.slice(0, i) : '';
+  const lib = name && Object.hasOwn(LIBS, name) ? LIBS[name] : undefined;
   const inner = rel.slice(i + 1);
   if (!lib || !lib.files.test(inner)) return null;
   const dir = libDir(lib.pkg);
@@ -344,8 +346,22 @@ export function delimitedPage(name: string, text: string, sep: string, shim: str
 
 const DATE_IDS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47]);
 const BUILTIN_FMT: Record<number, string> = { 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00', 9: '0%', 10: '0.00%', 11: '0.00E+00', 14: 'yyyy-mm-dd', 15: 'd-mmm-yy', 16: 'd-mmm', 17: 'mmm-yy', 18: 'h:mm AM/PM', 19: 'h:mm:ss AM/PM', 20: 'h:mm', 21: 'h:mm:ss', 22: 'yyyy-mm-dd h:mm', 37: '#,##0 ;(#,##0)', 38: '#,##0 ;[Red](#,##0)', 39: '#,##0.00;(#,##0.00)', 40: '#,##0.00;[Red](#,##0.00)', 45: 'mm:ss', 46: '[h]:mm:ss', 47: 'mm:ss.0', 49: '@' };
+/** Excel keeps a number format to 255 characters; a longer one comes from no spreadsheet app and is read per cell,
+ *  so it is left out (the cell shows as General). */
+const MAX_FMT = 255;
+/** `[Red]`, `[$€-407]`, `[h]` in a format: stops at the next `[`, so an unclosed one costs one pass, not one per `[`. */
+const BRACKETS = /\[[^\][]*\]/g;
 
 const pad = (n: number, w = 2) => String(n).padStart(w, '0');
+
+/** `n` (0 or more) rounded to `dec` decimals as Excel shows it: the number read to 15 significant digits, a half
+ *  rounded up. `toFixed` rounds the binary number instead: 1.005 is 1.00499999999999989… there, so it gave 1.00 (Excel
+ *  1.01), 2.675 gave 2.67 (2.68), 0.285 as 0% gave 28% (29%). */
+function roundShown(n: number, dec: number): number {
+  const [m, e] = n.toExponential(14).split('e');
+  const shifted = Number(`${m}e${Number(e) + dec}`);
+  return Math.abs(shifted) < 2 ** 53 ? Number(`${Math.round(shifted)}e${-dec}`) : n;
+}
 
 /** A cell's number as Excel would show it with that format (the common cases: dates, times, decimals, thousands,
  *  percent, a currency sign; anything else falls back to the plain number). Pure. */
@@ -354,7 +370,18 @@ export function formatNumber(v: number, code: string | undefined, date1904 = fal
   if (!code || /^general$/i.test(code) || code === '@') return general();
   const sec = code.split(';');
   const pick = v < 0 && sec[1] ? sec[1] : v === 0 && sec[2] ? sec[2] : sec[0]!;
-  const bare = pick.replace(/"[^"]*"/g, '').replace(/\\./g, '').replace(/\[[^\]]*\]/g, '');
+  const bare = pick.replace(/"[^"]*"/g, '').replace(/\\./g, '').replace(BRACKETS, '');
+  // An elapsed time counts on past a day: `[h]:mm` (also `[hh]`, or after `[Red]` or `[$-409]`) is 36:00 for 1.5 days,
+  // `[mm]:ss` 2160:00, `[ss]` 129600; the unit in brackets has no limit, the ones after it wrap as on a clock.
+  const elapsed = /\[(h+|m+|s+)\]/i.exec(pick.replace(/"[^"]*"/g, '').replace(/\\./g, ''))?.[1];
+  if (elapsed) {
+    const unit = elapsed[0]!.toLowerCase();
+    const total = Math.round(Math.abs(v) * 86400);
+    const big = unit === 'h' ? Math.floor(total / 3600) : unit === 'm' ? Math.floor(total / 60) : total;
+    const mins = unit === 'h' && /m/i.test(bare) ? `:${pad(Math.floor((total % 3600) / 60))}` : '';
+    const secs = unit !== 's' && /s/i.test(bare) ? `:${pad(total % 60)}` : '';
+    return `${v < 0 ? '-' : ''}${pad(big, elapsed.length)}${mins}${secs}`;
+  }
   if (/[dmyhs]/i.test(bare) && !/^[#0.,%\sE+-]*$/.test(bare)) {
     const ms = Math.round(((date1904 ? v + 1462 : v) - 25569) * 86400000);
     const d = new Date(ms);
@@ -364,28 +391,45 @@ export function formatNumber(v: number, code: string | undefined, date1904 = fal
     const date = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
     const secs = /s/i.test(bare);
     const time = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}${secs ? `:${pad(d.getUTCSeconds())}` : ''}`;
-    if (/^\[h\]/i.test(pick.trim())) {
-      const total = Math.round(v * 86400);
-      return `${Math.floor(total / 3600)}:${pad(Math.floor((total % 3600) / 60))}${secs ? `:${pad(total % 60)}` : ''}`;
-    }
     return hasDate && hasTime ? `${date} ${time}` : hasTime ? time : date;
   }
   const pct = bare.includes('%');
   const sci = /E[+-]/i.test(bare);
-  const dec = /\.(0+)/.exec(bare)?.[1]?.length ?? (/\.(#+)/.test(bare) ? -1 : 0);
+  // Decimals: as many as the format has 0s after the point; `#`s after them are shown only when not zero ("0.0#":
+  // 1.25 is 1.25, 1.5 is 1.5).
+  const frac = /\.([0#]+)/.exec(bare)?.[1] ?? '';
+  const dec = /^0+/.exec(frac)?.[0].length ?? (frac ? -1 : 0);
+  const maxDec = dec < 0 ? dec : Math.max(dec, frac.length);
   const thousands = /[#0],[#0]/.test(bare);
+  // "00000" (a zip code), "000.0": the integer part has at least as many digits as the format has 0s before the point.
+  const minInt = (/^[^.E]*/i.exec(bare)?.[0].match(/0/g) ?? []).length;
   const n = Math.abs(v) * (pct ? 100 : 1);
   let s: string;
-  if (sci) s = n.toExponential(Math.max(0, dec)).replace('e', 'E');
-  else if (dec < 0) s = String(Number(n.toPrecision(11)));
+  if (sci) {
+    // The exponent has as many digits as the format's 0s after E (1.23E+04 for "0.00E+00"); a + shows only with "E+".
+    const [m, e] = n.toExponential(14).split('e');
+    let mant = roundShown(Number(m), Math.max(0, dec));
+    let exp = Number(e);
+    if (mant >= 10) {
+      mant /= 10;
+      exp++;
+    }
+    const expDigits = /E[+-](0+)/i.exec(bare)?.[1]?.length ?? 1;
+    s = `${mant.toFixed(Math.max(0, dec))}E${exp < 0 ? '-' : /E\+/i.test(bare) ? '+' : ''}${pad(Math.abs(exp), expDigits)}`;
+  } else if (dec < 0) s = String(Number(n.toPrecision(11)));
   else {
-    s = n.toFixed(dec);
+    s = roundShown(n, maxDec).toFixed(maxDec);
+    if (maxDec > dec) s = s.replace(new RegExp(`(\\.\\d{${dec}}\\d*?)0+$`), '$1');
+    if (minInt > 1) {
+      const [i, f] = s.split('.');
+      s = i!.padStart(minInt, '0') + (f ? `.${f}` : '');
+    }
     if (thousands) {
       const [i, f] = s.split('.');
       s = i!.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (f ? `.${f}` : '');
     }
   }
-  const cur = /\[\$([^\]-]+)/.exec(pick)?.[1] ?? /["]?([€$£¥₹])["]?/.exec(pick.replace(/\[[^\]]*\]/g, ''))?.[1];
+  const cur = /\[\$([^\]-]+)/.exec(pick)?.[1] ?? /["]?([€$£¥₹])["]?/.exec(pick.replace(BRACKETS, ''))?.[1];
   if (cur) s = pick.indexOf(cur) < pick.search(/[#0]/) ? `${cur}${s}` : `${s} ${cur}`;
   if (pct) s += '%';
   const neg = v < 0 && !sec[1];
@@ -440,7 +484,7 @@ export function xlsxPage(name: string, buf: Buffer, shim: string): string {
   if (st) {
     const t = parseXml(st);
     const fmts = new Map<number, string>();
-    for (const f of findAll(find(t, 'numFmts'), 'numFmt')) fmts.set(Number(f.attrs.numFmtId), f.attrs.formatCode ?? '');
+    for (const f of findAll(find(t, 'numFmts'), 'numFmt')) if ((f.attrs.formatCode ?? '').length <= MAX_FMT) fmts.set(Number(f.attrs.numFmtId), f.attrs.formatCode ?? '');
     const fonts = kids(find(t, 'fonts'), 'font');
     const fills = kids(find(t, 'fills'), 'fill');
     for (const xf of kids(find(t, 'cellXfs'), 'xf')) {
@@ -533,7 +577,7 @@ function sheetHtml(t: XmlNode, shared: string[], styles: XfStyle[], date1904: bo
       if (!text && !style?.css) continue;
       const cls = style?.align === 'center' || style?.align === 'centerContinuous' ? 'c' : style?.align === 'right' ? 'r' : style?.align === 'left' ? 'l' : '';
       const fmt = style?.fmt ?? '';
-      const isDate = !!style?.date || (/[dmyhs]/i.test(fmt.replace(/"[^"]*"|\[[^\]]*\]/g, '')) && !/^[#0.,%\sE+-]*$/.test(fmt));
+      const isDate = !!style?.date || (/[dmyhs]/i.test(fmt.replace(/"[^"]*"|\[[^\][]*\]/g, '')) && !/^[#0.,%\sE+-]*$/.test(fmt));
       m.set(colIdx, { v: text, num: num && !cls, loc: num && !isDate, f: formula, style: style?.css || undefined, cls: [cls, style?.wrap ? 'w' : ''].filter(Boolean).join(' ') || undefined });
       if (text) nCols = Math.max(nCols, colIdx + 1);
     }
@@ -626,6 +670,7 @@ const SLIDE_CSS = `body{background:#e9e9ee}.slides{padding:14px;display:flex;fle
 .slide{position:relative;width:100%;background:#fff;color:#000;box-shadow:0 1px 4px rgba(0,0,0,.18);overflow:hidden;container-type:inline-size}
 .slide .sh{position:absolute;display:flex;flex-direction:column;overflow:hidden}.slide .sh.ctr{justify-content:center}.slide .sh.b{justify-content:flex-end}
 .slide p{margin:0;line-height:1.15;white-space:pre-wrap;overflow-wrap:break-word}.slide .pic{position:absolute;background-size:100% 100%;background-repeat:no-repeat}
+.slide .sh.chart svg{width:100%;height:100%;display:block}.slide .sh.chart .empty{font-size:1.2cqw;color:#777;padding:1cqw}
 .slide table{border-collapse:collapse;width:100%;height:100%}.slide td{border:1px solid #bbb;padding:.3cqw .6cqw;vertical-align:top}
 .sw .num{position:absolute;right:8px;bottom:8px;font-size:11px;line-height:1;color:#fff;background:rgba(40,40,44,.78);border-radius:4px;padding:4px 7px;pointer-events:none}
 @media (prefers-color-scheme:dark){body{background:#111113}}`;
@@ -874,6 +919,15 @@ function slideHtml(zip: Zip, part: string, load: (p: string) => { tree: XmlNode;
         h += `<div class="pic ${pic.cls}" style="${esc(pct(map(box)))}"></div>`;
       } else if (n.name === 'graphicFrame') {
         const box = xfrmOf(child(n, 'xfrm'));
+        // A chart: its own part, drawn from the values it keeps (pptxchart.ts).
+        const chartRef = find(child(n, 'graphic'), 'chart')?.attrs.id;
+        const chartPart = chartRef ? partRels.get(chartRef) : undefined;
+        if (box && chartPart && !chartPart.external && zip.has(chartPart.target)) {
+          const chart = readChart(parseXml(zip.text(chartPart.target) ?? ''), (x) => color(x && (x.name === 'solidFill' ? x : child(x, 'solidFill'))));
+          const palette = [scheme.accent1, scheme.accent2, scheme.accent3, scheme.accent4, scheme.accent5, scheme.accent6].filter((c): c is string => !!hex6(c));
+          h += `<div class="sh chart" style="${esc(pct(map(box)))}">${chart ? chartSvg(chart, box.w, box.h, palette) : '<div class="empty">This chart type is not shown here.</div>'}</div>`;
+          continue;
+        }
         const tbl = find(n, 'tbl');
         if (!box || !tbl) continue;
         let t = '<table>';
@@ -935,18 +989,36 @@ export async function documentPage(kind: string, name: string, buf: Buffer, shim
   try {
     if (kind === 'xlsx') html = xlsxPage(name, buf, shim);
     else if (kind === 'pptx') html = pptxPage(name, buf, shim);
-    else if (kind === 'csv' || kind === 'tsv') html = delimitedPage(name, buf.toString('utf8'), kind === 'tsv' ? '\t' : guessSep(buf.toString('utf8', 0, 4096)), shim);
-    else html = legacyPage(name, shim);
+    else if (kind === 'csv' || kind === 'tsv') {
+      const encoding = buf[0] === 0xff && buf[1] === 0xfe ? 'utf-16le'
+        : buf[0] === 0xfe && buf[1] === 0xff ? 'utf-16be' : 'utf-8';
+      const decoder = new TextDecoder(encoding, { ignoreBOM: true }); // guessSep and delimitedPage already strip the mark.
+      const sep = kind === 'tsv' ? '\t' : guessSep(decoder.decode(buf.subarray(0, 4096)));
+      html = delimitedPage(name, decoder.decode(buf), sep, shim);
+    } else html = legacyPage(name, shim);
   } catch (e) {
     html = failedPage(name, (e as Error).message || String(e), shim);
   }
   return withMeta(html, name, buf.length);
 }
 
-/** A CSV's separator: comma, or semicolon (Excel in many countries), or tab, whichever the first lines use most. */
+/** A CSV's separator: comma, semicolon (Excel in many countries) or tab. */
 export function guessSep(head: string): string {
-  const line = head.split(/\r?\n/).slice(0, 5).join('\n').replace(/"[^"]*"/g, '');
+  // Remove quoted fields before splitting into records, including a field cut short by the sample boundary.
+  const unquoted = head.replace(/^\uFEFF/, '').replace(/(^|[,;\t\r\n])"(?:[^"]|"")*(?:"|$)/g, '$1');
+  const rows = unquoted.split(/\r\n?|\n/).slice(0, 5).filter(Boolean);
+  const line = rows.join('\n');
   const count = (c: string) => line.split(c).length - 1;
-  const best = [',', ';', '\t'].sort((a, b) => count(b) - count(a))[0]!;
+  const separators = [',', ';', '\t'].sort((a, b) => count(b) - count(a));
+  const best = separators[0]!;
+  // Decimal commas can outnumber the separators but be absent from the header.
+  // Only override the frequency guess if one separator gives every record the same width.
+  if (rows.length > 1 && !rows[0]!.includes(best)) {
+    const consistent = separators.filter((sep) => {
+      const width = rows[0]!.split(sep).length;
+      return width > 1 && rows.every((row) => row.split(sep).length === width);
+    });
+    if (consistent.length === 1) return consistent[0]!;
+  }
   return count(best) ? best : ',';
 }

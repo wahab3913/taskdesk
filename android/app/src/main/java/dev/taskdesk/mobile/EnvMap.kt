@@ -1,110 +1,247 @@
 package dev.taskdesk.mobile
 
+import dev.taskdesk.mobile.api.MeshDevice
 import dev.taskdesk.mobile.api.Place
+import kotlin.math.ceil
 
 /**
- * The map on Settings › Environments: the pure rules, the same as the web's `envmap.ts` and the iPhone's `EnvMap.swift`; cases:
- * web/envmap.cases.json (EnvMapTest). The device you use Taskdesk on connects to this server; the server runs agents itself and
- * reaches the other environments (machines over SSH, your linked computer). Each line says how it connects and whether it is in use.
- * The phone lays out the narrow form only: the device on top, the server under it, the other environments as a tree below it.
+ * Settings › Environments (ui/DevicesScreen.kt, ui/EnvMapView.kt): the pure parts, a port of web/envmap.ts. The web
+ * (envmap.test.ts), the iPhone (EnvMapTests) and EnvMapTest run the same cases, web/envmap.cases.json: change them
+ * together. One list of every machine the person has: the server, their computers and phones on the Taskdesk network,
+ * and the machines agents reach over SSH. The map draws the Taskdesk network as one soft area around this device and
+ * everything in it; an SSH environment sits outside it, its line marked "SSH". The list under the map groups the same
+ * devices. Kinds, states and places are the web's words ("server", "working", "net", …), so the cases compare as they are.
  */
 object EnvMap {
-    enum class LinkState(val key: String) { USE("use"), STANDBY("standby"), OFF("off") }
-    enum class Kind { CLIENT, HUB, ENV }
+    /** A server this device keeps in its list (the saved servers, ServerChoice). */
+    data class MapServer(val id: String, val name: String, val host: String, val current: Boolean)
 
-    data class Node(val id: String, val kind: Kind, val name: String, val icon: String, val state: LinkState, val tasks: Int, val isDefault: Boolean, val via: String?, val place: Place?)
-    data class Edge(val from: String, val to: String, val label: String, val state: LinkState)
-    data class Graph(val nodes: List<Node>, val edges: List<Edge>)
-    data class Box(val x: Double, val y: Double, val w: Double, val h: Double)
-    data class Pt(val x: Double, val y: Double)
-    /** A line from `from` to `to`, through `corner` when it has one; `mid` is where its label sits. */
-    data class PlacedEdge(val edge: Edge, val from: Pt, val to: Pt, val corner: Pt?, val mid: Pt?)
-    data class Layout(val boxes: Map<String, Box>, val edges: List<PlacedEdge>, val width: Double, val height: Double)
-    data class View(val s: Double, val x: Double, val y: Double)
+    /** This device when the network does not name it: "computer" or "phone", and a name. */
+    data class Client(val kind: String, val name: String)
 
-    const val CLIENT = "client"
+    /**
+     * `hub`: what the place "mac" (the service this app talks to) is: "me" (Taskdesk on this device; never on a phone),
+     * "server" or "computer" (a computer's own Taskdesk the phone is paired with). `hubName`: its name while there is no
+     * place for it yet.
+     */
+    data class EnvInput(
+        val places: List<Place>,
+        val devices: List<MeshDevice>,
+        val servers: List<MapServer>,
+        val hub: String,
+        val hubName: String,
+        val client: Client,
+    )
+
+    /**
+     * One machine. `kind`: server, computer, phone, ssh. `state`: working (tasks run there), online, offline, unknown (a
+     * saved server nobody asked: no badge). `where`: net (inside the network's area), ssh (outside, an SSH line), list (only
+     * in the list: another saved server). `netName`: its name on the network when that is not already its name (the map's
+     * This device card shows `netName ?: name`). `place`, `device`, `server`: the place (GET /api/places), the device of
+     * the network, the saved server it is. `linked`: the place is the person's own computer (runs tasks, never the default).
+     */
+    data class EnvDevice(
+        val id: String,
+        val kind: String,
+        val name: String,
+        val state: String = "online",
+        val tasks: Int = 0,
+        val me: Boolean = false,
+        val netName: String? = null,
+        val isDefault: Boolean = false,
+        val where: String = "net",
+        val place: String? = null,
+        val device: String? = null,
+        val server: String? = null,
+        val linked: Boolean = false,
+        val ssh: String? = null,
+        val host: String? = null,
+        val lastSeen: String? = null,
+    )
+
+    private const val AUTO = "auto"
     private const val HUB = "mac"
+    val GROUPS = listOf("server", "computer", "phone", "ssh")
 
-    /** How the phone reaches the server: a tailnet address, or an address on the internet ("local" for the same device). */
-    fun routeOf(host: String): String {
-        val h = host.lowercase().trim('[', ']')
-        if (h == "localhost" || h == "::1" || h.startsWith("127.")) return "local"
-        if (h.endsWith(".ts.net")) return "tailscale"
-        val parts = h.split(".")
-        if (parts.size == 4 && parts[0] == "100" && (parts[1].toIntOrNull() ?: -1) in 64..127) return "tailscale"
-        return "web"
-    }
+    private val Place.ok: Boolean get() = status?.ok != false
+    private val Place.taskCount: Int get() = tasks ?: 0
+    private val Place.sshHost: String? get() = ssh?.takeIf { it.isNotEmpty() }
+    private fun placeState(p: Place): String = if (!p.ok) "offline" else if (p.taskCount > 0) "working" else "online"
 
-    /** The line between the device and the server, as an English key for `tr`. */
-    fun routeLabel(overMesh: Boolean, host: String): String = if (overMesh) "Taskdesk network" else if (routeOf(host) == "tailscale") "Tailscale" else "Internet"
-
-    fun placeState(p: Place): LinkState = if (p.status?.ok == false) LinkState.OFF else if ((p.tasks ?: 0) > 0) LinkState.USE else LinkState.STANDBY
-
-    /** The device, the server and every other environment; Auto is a choice for new tasks, not a machine, so it is no node. */
-    fun buildGraph(places: List<Place>, clientName: String, clientIcon: String, route: String, hubFallback: String): Graph {
+    /** Every machine once, in the list's order: servers, computers, phones, SSH environments; this device first in its group. */
+    fun envDevices(input: EnvInput): List<EnvDevice> {
+        val places = input.places.filter { it.id != AUTO }
         val hubPlace = places.find { it.id == HUB }
-        val hub = Node(HUB, Kind.HUB, hubPlace?.name ?: hubFallback, "server", hubPlace?.let(::placeState) ?: LinkState.STANDBY, hubPlace?.tasks ?: 0, hubPlace?.default ?: false, route, hubPlace)
-        val envs = places.filter { it.id != HUB && it.id != "auto" }.map { p ->
-            Node(p.id, Kind.ENV, p.name, if (p.mac == true) "laptop" else "server", placeState(p), p.tasks ?: 0, p.default, if (p.mac == true) "Linked" else "SSH", p)
+        val own = places.filter { it.id != HUB && (it.mac == true || it.sshHost != null) }
+        val others = places.filter { it.id != HUB && it.mac != true && it.sshHost == null }
+        val out = mutableListOf<EnvDevice>()
+        val current = input.servers.find { it.current }
+
+        // The service this app talks to: a server, or the computer the phone is paired with.
+        val hubName = hubPlace?.name ?: input.hubName
+        val asServer = input.hub == "server" && current != null
+        val hub = EnvDevice(
+            id = "place:$HUB", kind = if (input.hub == "server") "server" else "computer", name = hubName,
+            state = hubPlace?.let(::placeState) ?: "online", tasks = hubPlace?.taskCount ?: 0, me = input.hub == "me",
+            isDefault = hubPlace?.default == true, place = HUB,
+            server = if (asServer) current!!.id else null,
+            host = if (asServer) current!!.host.takeIf { it.isNotEmpty() && it != hubName } else null,
+        )
+        out += hub
+        for (p in others) out += EnvDevice(id = "place:${p.id}", kind = "server", name = p.name, place = p.id, isDefault = p.default, state = placeState(p), tasks = p.taskCount)
+
+        // The person's devices on the Taskdesk network; one that is their computer running tasks is that place, once.
+        val used = mutableSetOf<String>()
+        for (m in input.devices) {
+            val p = m.place?.takeIf { it.isNotEmpty() }?.let { id -> own.find { it.id == id } }
+            if (p != null) used += p.id
+            val kind = when (m.kind) { "phone" -> "phone"; "server" -> "server"; else -> "computer" }
+            val name = p?.name ?: m.name
+            out += EnvDevice(
+                id = "device:${m.id}", kind = kind, name = name, device = m.id,
+                me = m.self == true && !hub.me,
+                netName = m.name.takeIf { it.isNotEmpty() && it != name },
+                lastSeen = if (m.online) null else m.lastSeen,
+                place = p?.id, linked = p?.mac == true, isDefault = p?.default == true, tasks = p?.taskCount ?: 0,
+                state = if (!m.online) "offline" else if (p != null && p.taskCount > 0) "working" else "online",
+            )
         }
-        val me = Node(CLIENT, Kind.CLIENT, clientName, clientIcon, LinkState.USE, 0, false, null, null)
-        return Graph(listOf(me, hub) + envs, listOf(Edge(CLIENT, HUB, route, LinkState.USE)) + envs.map { Edge(HUB, it.id, it.via ?: "", it.state) })
+        // Computers and SSH machines that run tasks and are no device of the network.
+        for (p in own) {
+            if (p.id in used) continue
+            val ssh = p.sshHost
+            out += EnvDevice(
+                id = "place:${p.id}", kind = if (ssh != null) "ssh" else "computer", name = p.name, place = p.id, linked = p.mac == true,
+                isDefault = p.default, state = placeState(p), tasks = p.taskCount, ssh = ssh, where = if (ssh != null) "ssh" else "net",
+            )
+        }
+        // This device, when the network did not name it: a phone without the network, an older server.
+        if (out.none { it.me }) out += EnvDevice(id = "this", kind = input.client.kind, name = input.client.name, me = true)
+        // The other servers this device keeps: only in the list (they are not in this network); switch to one or forget it.
+        for (s in input.servers) {
+            if (s.current) continue
+            out += EnvDevice(id = "server:${s.id}", kind = "server", name = s.name, server = s.id, state = "unknown", where = "list", host = s.host.takeIf { it.isNotEmpty() && it != s.name })
+        }
+        // A stable sort: the groups' order, this device first in its group, else as added.
+        return out.sortedBy { GROUPS.indexOf(it.kind) * 2 + if (it.me) 0 else 1 }
     }
 
-    private const val PAD = 28.0
-    private const val H = 64.0
-    private const val GAP = 18.0
-    private const val W = 212.0
+    /** What a device's strip and ⋯ menu offer: "use", "switch", "remove". Phones only Remove; this device never Remove;
+     *  Use for new tasks only for a place an admin may pick (never the person's own linked computer); Switch to another
+     *  saved server. */
+    fun actionsFor(d: EnvDevice, admin: Boolean, canForget: (String) -> Boolean): List<String> = buildList {
+        if (d.kind != "phone" && d.place != null && !d.linked && admin) add("use")
+        if (d.kind == "server" && d.server != null && d.where == "list") add("switch")
+        if (!d.me && removeTarget(d, admin, canForget) != null) add("remove")
+    }
 
-    /** One column under the other: the device on top, the server under it, the other environments as a tree below the server. */
-    fun layout(g: Graph): Layout {
-        val hub = g.nodes.find { it.kind == Kind.HUB }
-        val me = g.nodes.find { it.kind == Kind.CLIENT }
-        if (hub == null || me == null) return Layout(emptyMap(), emptyList(), 0.0, 0.0)
-        val envs = g.nodes.filter { it.kind == Kind.ENV }
-        val boxes = mutableMapOf<String, Box>()
-        boxes[me.id] = Box(PAD, PAD, W, H)
-        val hubBox = Box(PAD, PAD + H + 56, W, H)
-        boxes[hub.id] = hubBox
-        val start = hubBox.y + H + 26
-        envs.forEachIndexed { i, n -> boxes[n.id] = Box(PAD + 32, start + i * (H + GAP), W - 32, H) }
-        val height = (if (envs.isEmpty()) hubBox.y + H else start + envs.size * (H + GAP) - GAP) + PAD
-        val edges = g.edges.mapNotNull { e ->
-            val a = boxes[e.from] ?: return@mapNotNull null
-            val z = boxes[e.to] ?: return@mapNotNull null
-            if (e.from == CLIENT) {
-                val x = a.x + a.w / 2
-                PlacedEdge(e, Pt(x, a.y + a.h), Pt(x, z.y), null, Pt(x, (a.y + a.h + z.y) / 2))
-            } else {
-                val x = a.x + 16
-                PlacedEdge(e, Pt(x, a.y + a.h), Pt(z.x, z.y + z.h / 2), Pt(x, z.y + z.h / 2), null)
+    /** What Remove does: "device" (it leaves the network), "place" (the SSH machine goes: an admin's, while no task runs
+     *  there), "server" (this device forgets the saved server). Null: nothing to remove. */
+    fun removeTarget(d: EnvDevice, admin: Boolean, canForget: (String) -> Boolean): String? = when {
+        d.me -> null
+        d.device != null -> "device"
+        d.kind == "ssh" && d.place != null && admin && d.tasks == 0 -> "place"
+        d.server != null && canForget(d.server) -> "server"
+        else -> null
+    }
+
+    // ---- The map ----
+
+    data class Pt(val x: Double, val y: Double)
+    data class Area(val x: Double, val y: Double, val w: Double, val h: Double, val r: Double)
+    data class Line(val id: String, val x1: Double, val y1: Double, val x2: Double, val y2: Double, val state: String)
+    data class Pill(val id: String, val x: Double, val y: Double)
+
+    /** The world: its size, the network's area and label, each card's centre (`nodes`), the lines from this device and
+     *  "SSH" on each line that leaves the area (`pills`). */
+    data class MapLayout(
+        val w: Double, val h: Double, val area: Area, val label: Pt, val cardW: Double, val cardH: Double,
+        val nodes: Map<String, Pt>, val lines: List<Line>, val pills: List<Pill>,
+    )
+
+    const val CARD_H = 56.0
+
+    /**
+     * Where everything goes. Wide (a desktop's settings pane, kept for the cases): this device in the middle of the area,
+     * servers and computers in a column on its left, phones on its right, the SSH machines outside on the right. Narrow
+     * (the phones): the devices in two columns, this device between the top and the bottom rows, the SSH machines below
+     * the area. The world scales to fit the view (fitView).
+     */
+    fun layoutMap(devices: List<EnvDevice>, wide: Boolean): MapLayout {
+        val me = devices.find { it.me && it.where == "net" } ?: devices.find { it.me }
+        val inNet = devices.filter { it.where == "net" && it !== me }
+        val seq = listOf("server", "computer", "phone").flatMap { k -> inNet.filter { it.kind == k } }
+        val half = (seq.size + 1) / 2
+        val left = seq.take(half)
+        val right = seq.drop(half)
+        val ssh = devices.filter { it.where == "ssh" && it !== me }
+        val rows = maxOf(1, left.size, right.size)
+        val nodes = LinkedHashMap<String, Pt>()
+        val lines = mutableListOf<Line>()
+        val pills = mutableListOf<Pill>()
+        fun line(d: EnvDevice, c: Pt) {
+            val p = nodes.getValue(d.id)
+            lines += Line(d.id, c.x, c.y, p.x, p.y, d.state)
+        }
+        if (wide) {
+            val spacing = if (rows == 2) 180.0 else 90.0
+            val span = (rows - 1) * spacing
+            val areaH = maxOf(144.0, span + 168, (ssh.size - 1) * 76 + CARD_H + 24)
+            val c = Pt(316.0, 16 + areaH / 2)
+            fun columnY(index: Int, count: Int) = c.y + (index - (count - 1) / 2.0) * spacing
+            // Three rows or more put a card level with this device: the columns move out to keep a gap.
+            val (lx, rx) = if (rows > 2) 110.0 to 522.0 else 130.0 to 502.0
+            left.forEachIndexed { i, d -> nodes[d.id] = Pt(lx, columnY(i, left.size)) }
+            right.forEachIndexed { i, d -> nodes[d.id] = Pt(rx, columnY(i, right.size)) }
+            val sTop = c.y - ((ssh.size - 1) * 76.0) / 2
+            ssh.forEachIndexed { i, d -> nodes[d.id] = Pt(770.0, sTop + i * 76) }
+            if (me != null) nodes[me.id] = c
+            for (d in seq) line(d, c)
+            for (d in ssh) {
+                val p = nodes.getValue(d.id)
+                fun yAt(x: Double) = c.y + ((p.y - c.y) * (x - c.x)) / (p.x - c.x)
+                line(d, Pt(616.0, yAt(616.0)))
+                pills += Pill(d.id, 649.0, yAt(649.0))
             }
+            return MapLayout(if (ssh.isNotEmpty()) 880.0 else 632.0, areaH + 32, Area(16.0, 16.0, 600.0, areaH, 36.0), Pt(36.0, 28.0), 176.0, CARD_H, nodes, lines, pills)
         }
-        return Layout(boxes, edges, PAD * 2 + W, height)
+        val topRows = (rows + 1) / 2
+        fun rowY(i: Int): Double = if (i < topRows) 69.0 + i * 76 else 222.0 + (topRows - 1) * 76 + (i - topRows) * 76
+        val c = Pt(190.0, 148.0 + (topRows - 1) * 76)
+        left.forEachIndexed { i, d -> nodes[d.id] = Pt(96.0, rowY(i)) }
+        right.forEachIndexed { i, d -> nodes[d.id] = Pt(284.0, rowY(i)) }
+        val areaBottom = maxOf(c.y, rowY(rows - 1)) + CARD_H / 2 + 8
+        ssh.forEachIndexed { i, d -> nodes[d.id] = Pt(190.0, areaBottom + 67 + i * 76) }
+        if (me != null) nodes[me.id] = c
+        for (d in seq + ssh) line(d, c)
+        ssh.firstOrNull()?.let { pills += Pill(it.id, c.x, areaBottom + 16) }
+        val h = if (ssh.isNotEmpty()) nodes.getValue(ssh.last().id).y + 41 else areaBottom + 8
+        return MapLayout(380.0, h, Area(8.0, 8.0, 364.0, areaBottom - 8, 22.0), Pt(23.0, 19.0), 158.0, CARD_H, nodes, lines, pills)
     }
 
-    /** Scale and offset so the whole map fits the view, never larger than 1:1, centred. */
-    fun fit(viewW: Double, viewH: Double, contentW: Double, contentH: Double, margin: Double = 12.0): View {
-        if (contentW == 0.0 || contentH == 0.0 || viewW == 0.0 || viewH == 0.0) return View(1.0, 0.0, 0.0)
-        val s = minOf(1.0, (viewW - margin * 2) / contentW, (viewH - margin * 2) / contentH)
-        val k = maxOf(0.3, s)
-        return View(k, (viewW - contentW * k) / 2, (viewH - contentH * k) / 2)
+    /** The world's scale and offset in the view (`s`, `x`, `y`). */
+    data class View(val s: Double, val x: Double, val y: Double)
+    /** A fitted view and the height the view takes. */
+    data class Fit(val s: Double, val x: Double, val y: Double, val h: Double) {
+        val view: View get() = View(s, x, y)
     }
 
-    /** Zoom by a factor around a point of the view, kept between 0.3 and 2. */
-    fun zoom(v: View, factor: Double, atX: Double, atY: Double): View {
-        val s = minOf(2.0, maxOf(0.3, v.s * factor))
+    /** The map fits the width in the page, or the whole viewport in full size. */
+    fun fitView(viewW: Double, viewH: Double, worldW: Double, worldH: Double, full: Boolean = false): Fit {
+        if (worldW == 0.0 || worldH == 0.0 || viewW == 0.0) return Fit(1.0, 0.0, 0.0, worldH)
+        if (full) {
+            val s = minOf((viewW - 32) / worldW, (viewH - 32) / worldH, 1.6)
+            return Fit(s, (viewW - worldW * s) / 2, (viewH - worldH * s) / 2, viewH)
+        }
+        val s = minOf(1.0, viewW / worldW)
+        val h = ceil(worldH * s)
+        return Fit(s, (viewW - worldW * s) / 2, (h - worldH * s) / 2, h)
+    }
+
+    /** Zoom by a step around a point of the view, kept between 0.35 and 3. */
+    fun zoomAt(v: View, factor: Double, at: Pt): View {
+        val s = (v.s * factor).coerceIn(0.35, 3.0)
         val k = s / v.s
-        return View(s, atX - (atX - v.x) * k, atY - (atY - v.y) * k)
-    }
-
-    /** The nodes a search finds: its words in the name or the connection, any case. Empty: all. */
-    fun match(nodes: List<Node>, q: String): Set<String> {
-        val words = q.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        if (words.isEmpty()) return nodes.map { it.id }.toSet()
-        return nodes.filter { n ->
-            val hay = "${n.name} ${n.via ?: ""} ${n.place?.ssh ?: ""}".lowercase()
-            words.all { hay.contains(it) }
-        }.map { it.id }.toSet()
+        return View(s, at.x - (at.x - v.x) * k, at.y - (at.y - v.y) * k)
     }
 }

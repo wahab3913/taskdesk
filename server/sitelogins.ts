@@ -82,7 +82,7 @@ export type MacKey = {
   at?: number;
   text?: string;
   signature?: string;
-  /** `computer`: the computer set itself up (Settings › Passwords and keys › This computer, the person's own click): it holds its
+  /** `computer`: the computer set itself up (Settings › Passwords and keys › Your devices › Computers, the person's own click): it holds its
    *  own vaults and approves them with Touch ID without a phone. A paired phone signs the same key later (`text`,
    *  `signature`) and seals its own vaults to it too (linking). Missing: added by the phone after the pairing. */
   by?: 'computer';
@@ -279,7 +279,7 @@ function load(): Saved {
   try {
     const v = JSON.parse(fs.readFileSync(FILE, 'utf8')) as Saved;
     if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('not an object');
-    saved = { people: v.people ?? {}, grants: Array.isArray(v.grants) ? v.grants : [] };
+    saved = { people: v.people ?? {}, grants: Array.isArray(v.grants) ? v.grants : [], ...(Array.isArray(v.fills) ? { fills: v.fills } : {}) };
   } catch (e) {
     // Only a missing file is a first start; a file that does not read is kept aside, not saved over.
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') setAside(FILE, e);
@@ -416,7 +416,7 @@ export function notePairing(person: string, p: { phoneKey: string; loginsKey: st
 export function setMacKey(person: string, input: { publicKey: unknown; text: unknown; signature: unknown; sealed: unknown }, now = Date.now()): MacKey {
   const c = load().people[person];
   const p = c?.paired;
-  if (!c || !p?.loginsKey) throw new Error('Pair this phone with your computer first (Settings › Your computer › Pair): the pairing tells the phone which key is the computer\'s.');
+  if (!c || !p?.loginsKey) throw new Error('Pair this phone with your computer first (Settings › Your computer): the pairing tells the phone which key is the computer\'s.');
   if (input.publicKey !== p.loginsKey) throw new Error('This is not the logins key of the paired Mac.');
   if (!isMacKeyText(input.text, p.loginsKey)) throw new Error('The signed text does not name this Mac key.');
   if (typeof input.signature !== 'string' || input.signature.length < 40 || input.signature.length > 400 || !checkSigned(p.phoneKey, input.text, input.signature)) throw new Error('Not signed by the paired phone.');
@@ -535,7 +535,7 @@ export function removeMacKey(person: string, opts: { pairing?: boolean; publicKe
   return m?.publicKey ?? null;
 }
 
-/** The phone published its key (Settings › Protected › Website logins). A new key makes the sealed tokens useless:
+/** The phone published its key (Settings › Passwords and keys › Your devices › Website logins). A new key makes the sealed tokens useless:
  *  only with `replace`, and those vaults then need the setup again. */
 export function setPhoneKey(person: string, publicKey: unknown, signed: { text?: unknown; signature?: unknown } | undefined, replace = false): PhoneKey {
   if (typeof publicKey !== 'string') throw new Error('No key.');
@@ -590,9 +590,9 @@ export function putVault(person: string, input: { /** Taskdesk's own vaults (pws
     const toPhone = input.sealed !== undefined && input.sealed !== null;
     const toMac = input.sealedMac !== undefined && input.sealedMac !== null;
     // Each device holds its own copy: the phone's, the computer's, or both. A vault needs at least one of them.
-    if (!toPhone && !toMac) throw new Error(c.key || c.computers?.length ? 'An on-request vault needs its token sealed to your phone or your computer.' : 'No phone or computer key yet: set up the phone app (Settings › Protected › Website logins) or this computer (Settings › Passwords and keys › This computer).');
+    if (!toPhone && !toMac) throw new Error(c.key || c.computers?.length ? 'An on-request vault needs its token sealed to your phone or your computer.' : 'No phone or computer key yet: set up the phone app (Settings › Passwords and keys › Your devices › Website logins) or this computer (Settings › Passwords and keys › Your devices › Computers).');
     if (toPhone) {
-      if (!c.key) throw new Error('No phone key yet: on the phone, Settings › Protected › Website logins › Set up.');
+      if (!c.key) throw new Error('No phone key yet: on the phone, Settings › Passwords and keys › Your devices › Website logins › Set up.');
       if (!isSealed(input.sealed, c.key.publicKey)) throw new Error('The sealed token does not fit the phone key the server has.');
       v.sealed = input.sealed as Sealed;
     }
@@ -719,7 +719,7 @@ export function setPhoneToken(person: string, input: { name: unknown; account: u
   // The computer's own share (items-share) of a vault the person removed: refused. A setup (the person) adds it again.
   if (fromComputer && !c.vaults.some((x) => x.slug === slug) && stillRemoved(c, slug, input.addedAt)) throw new Error(`${name} was removed in Settings › Passwords and keys.`);
   if (!fromComputer && c.removed?.[slug] !== undefined) delete c.removed[slug];
-  if (!c.key) throw new Error('No phone key yet: on the phone, Settings › Protected › Website logins › Set up.');
+  if (!c.key) throw new Error('No phone key yet: on the phone, Settings › Passwords and keys › Your devices › Website logins › Set up.');
   if (!isSealed(input.sealed, c.key.publicKey)) throw new Error('The sealed token does not fit the phone key the server has.');
   let v = c.vaults.find((x) => x.slug === slug);
   if (v && v.tier === 'request') throw new Error(`${v.name} is on request here: remove it first.`);
@@ -797,6 +797,14 @@ const cardSecrets = new Map<string, { meta: CardMeta; s: CardSecrets }>();
 const keyValues = new Map<string, Map<string, { name: string; value: string }>>();
 /** The secrets of approved items, per grant: memory only. */
 const secrets = new Map<string, Map<string, { meta: ItemMeta; vault: string; s: ItemSecrets }>>();
+/** Every secret value this process holds right now (approved logins, OTP seeds, cards): clipboard.ts refuses to copy
+ *  any of them, so an agent cannot move a vault secret to the person's clipboard. */
+export function heldSecrets(): string[] {
+  const out: string[] = [];
+  for (const items of secrets.values()) for (const { s } of items.values()) for (const v of [s.password, s.otp]) if (v) out.push(v);
+  for (const { s } of cardSecrets.values()) for (const v of [s.number, s.cvc]) if (v) out.push(v);
+  return out;
+}
 const waiters = new Map<string, Set<() => void>>();
 type GrantListener = (g: LoginGrant, change: 'requested' | 'added' | 'decided' | 'fill') => void;
 const listeners = new Set<GrantListener>();
@@ -945,7 +953,7 @@ export function requestLogin(input: { person: string; taskId: string; taskTitle:
   return { grant: g, joined: false };
 }
 
-// ---------- keys (Settings › Keys, server/secrets.ts) ----------
+// ---------- keys (Settings › Passwords and keys › Keys, server/secrets.ts) ----------
 
 /** The label a key's request shows where a login shows its site (phones, the computer's dialog). */
 export const keySite = (name: string) => `${name} (key)`;
@@ -1312,11 +1320,16 @@ export async function approveLogin(person: string, grantId: string, tokens: unkn
     }
     if (g.kind === 'secret') {
       try {
-        const m = await managerFor(v.manager, run);
         const ids = g.items.filter((i) => i.vault === slug && i.id).map((i) => i.id!);
-        const vals = m.getSecrets ? await m.getSecrets(token, ids) : new Map();
-        if (!vals.size) errors.push(`${v.name}: the key is not in the vault`);
-        else keyGot.set(slug, vals);
+        if (!ids.length) {
+          // Gate-only approval (unsealable connector at "Asks you"): the verified vault token above proves device presence.
+          keyGot.set(slug, new Map());
+        } else {
+          const m = await managerFor(v.manager, run);
+          const vals = m.getSecrets ? await m.getSecrets(token, ids) : new Map();
+          if (!vals.size) errors.push(`${v.name}: the key is not in the vault`);
+          else keyGot.set(slug, vals);
+        }
       } catch (e) {
         errors.push(`${v.name}: ${(e as Error).message}`);
       }
@@ -1370,7 +1383,8 @@ export async function approveLogin(person: string, grantId: string, tokens: unkn
   g.decidedAt = now;
   if (g.kind === 'secret') {
     const all = new Map([...keyGot.values()].flatMap((m) => [...m]));
-    if (!all.size) {
+    const wantsValues = g.items.some((i) => !!i.id);
+    if (wantsValues ? !all.size : !keyGot.size) {
       g.error = errors.join('; ').slice(0, 300) || 'The key could not be read.';
       finish(g, 'ended', 'error');
       save();
@@ -1540,17 +1554,21 @@ export function macAskOf(g: LoginGrant, publicKey?: string): { id: string; rev: 
     sealed[slug] = box;
   }
   const name = (slug: string) => c.vaults.find((x) => x.slug === slug)?.name ?? slug;
-  return { id: g.id, rev: g.rev, person: g.person, taskTitle: g.taskTitle, reason: g.reason, sites: [...g.sites], items: g.items.map((i) => ({ title: i.id ? i.title : `Any login for ${i.host}`, host: i.host, vault: name(i.vault) })), minutes: g.minutes, sealed, vaultNames: Object.fromEntries(Object.keys(sealed).map((s) => [s, name(s)])), ...(g.kind === 'card' ? { kind: 'card' as const, submit: g.submit === true, ...(g.amount ? { amount: g.amount } : {}) } : {}) };
+  return { id: g.id, rev: g.rev, person: g.person, taskTitle: g.taskTitle, reason: g.reason, sites: [...g.sites], items: g.items.map((i) => ({ title: i.id || g.kind === 'secret' ? i.title : `Any login for ${i.host}`, host: i.host, vault: name(i.vault) })), minutes: g.minutes, sealed, vaultNames: Object.fromEntries(Object.keys(sealed).map((s) => [s, name(s)])), ...(g.kind === 'card' ? { kind: 'card' as const, submit: g.submit === true, ...(g.amount ? { amount: g.amount } : {}) } : {}) };
 }
 
 function wake(id: string) {
   for (const fn of waiters.get(id) ?? []) fn();
   waiters.delete(id);
 }
+/** Requests a call is waiting on right now: the decision is that call's result, so tools.ts sends no message. */
+const waited = new Map<string, number>();
+export const loginWaited = (id: string) => waited.has(id);
 export function waitForLogin(id: string, ms: number): Promise<LoginGrant | undefined> {
   const g = getLoginGrant(id);
   if (!g || (g.state !== 'pending' && g.state !== 'approving')) return Promise.resolve(g);
-  return new Promise((resolve) => {
+  waited.set(id, (waited.get(id) ?? 0) + 1);
+  return new Promise<LoginGrant | undefined>((resolve) => {
     const done = () => {
       clearTimeout(t);
       waiters.get(id)?.delete(done);
@@ -1560,6 +1578,11 @@ export function waitForLogin(id: string, ms: number): Promise<LoginGrant | undef
     t.unref?.();
     if (!waiters.has(id)) waiters.set(id, new Set());
     waiters.get(id)!.add(done);
+  }).finally(() => {
+    // After the change's listeners ran (wake comes before tell), so they still see the call waiting.
+    const n = (waited.get(id) ?? 1) - 1;
+    if (n) waited.set(id, n);
+    else waited.delete(id);
   });
 }
 

@@ -308,7 +308,7 @@ enum Demo {
             case "/api/usage": return usage(now)
             case "/api/folders": return encode(["api", "web-app", "admin", "infra", "docs"].enumerated().map { ["path": dir + $1, "recent": $0 < 2] })
             case "/api/places": return encode([["id": "auto", "name": "Auto", "default": true], ["id": "mac", "name": "This server", "default": false, "tasks": 3, "status": ["ok": true, "memAvailableMb": 41_000, "memTotalMb": 64_000]], ["id": "laptop", "name": "Your computer", "mac": true, "default": false, "tasks": 1, "status": ["ok": true, "memAvailableMb": 9_000, "memTotalMb": 16_000]], ["id": "build", "name": "Build server", "ssh": "ci@build.example.com", "default": false, "tasks": 0, "status": ["ok": true, "memAvailableMb": 30_000, "memTotalMb": 32_000]], ["id": "old", "name": "Old box", "ssh": "me@old.example.com", "default": false, "tasks": 0, "status": ["ok": false, "error": "Not reachable"]]])
-            case "/api/mesh": return encode(["on": true, "devices": [["id": "1", "name": "work-laptop", "ip": "100.64.0.2", "online": true], ["id": "2", "name": "phone", "ip": "100.64.0.3", "online": false, "lastSeen": "2026-12-01T09:00:00Z"]]])
+            case "/api/mesh": return encode(["on": true, "devices": [["id": "1", "name": "work-laptop", "ip": "100.64.0.2", "online": true], ["id": "2", "name": "phone", "kind": "phone", "ip": "100.64.0.3", "online": false, "lastSeen": "2026-12-01T09:00:00Z"]]])
             case "/api/vault": return encode(["logins": ["person": "demo", "minutes": 120, "vaults": [Any](), "grants": s.grants] as [String: Any]])
             // Connectors with Connect a service (server/routes/logins.ts `catalogFor`), and the brief a Connect starts.
             case "/api/logins": return encode(Self.logins(now))
@@ -332,7 +332,10 @@ enum Demo {
         case "/api/settings/bug-offers": s.bugOffers = b["on"] as? Bool == true; return encode(["on": s.bugOffers])
         case "/api/bug-reports/preview":
             var r = b; r["screenshot"] = nil; r["schema"] = "taskdesk.bug-report/1"
-            return encode(["report": r, "sending": false])
+            let text = (b["text"] as? String) ?? ""
+            let title = text.split(separator: "\n").first.map(String.init) ?? "Bug" // i18n-ignore: demo data
+            let issueURL = "https://github.com/taskdeskdev/taskdesk/issues/new?title=" + (title.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "")
+            return encode(["report": r, "sending": false, "issue": ["title": title, "body": text, "url": issueURL]])
         case "/api/bug-reports/github":
             let text = b["text"] as? String ?? ""
             let t = githubTask(s, now, text)
@@ -503,7 +506,7 @@ enum Demo {
 
     /// The task "Take it to GitHub" starts; its id.
     private static func githubTask(_ s: State, _ now: Double, _ text: String) -> String {
-        let prompt = "Take this bug report to GitHub: open an issue and, when you can, a pull request with the fix." + (text.isEmpty ? "" : "\n\n\(text)")
+        let prompt = "Prepare a public GitHub issue with steps to reproduce the bug." + (text.isEmpty ? "" : "\n\n\(text)")
         var t = newTask(s, now, prompt, dir + "taskdesk")
         t["title"] = "Bug report on GitHub"
         s.tasks[0] = t
@@ -515,45 +518,50 @@ enum Demo {
         for (id, until) in s.workUntil where until <= now {
             s.workUntil[id] = nil
             guard let i = s.index(id), s.tasks[i]["busy"] as? Bool == true else { continue }
+            let isBugReport = s.tasks[i]["title"] as? String == "Bug report on GitHub"
+            let nextSteps: [[String: String]] = isBugReport ? [] : [
+                ["label": "Open a pull request", "kind": "here"],
+                ["label": "Check it again tomorrow", "kind": "remind", "at": "tomorrow 9:00"],
+            ]
             s.n += 1
             s.events[id, default: []].append([
                 "id": "r\(s.n)", "at": now, "kind": "done",
                 "summary": "**Done.** This is the demo, so nothing ran. On your own Taskdesk an agent does the work on your computer or server and reports back here.",
                 "links": [Any](), "todos": [Any](),
-                "nextSteps": [["label": "Open a pull request", "kind": "here"], ["label": "Check it again tomorrow", "kind": "remind", "at": "tomorrow 9:00"]],
+                "nextSteps": nextSteps,
             ])
             s.tasks[i].merge(["busy": false, "status": "input", "pending": "done", "now": NSNull(), "preview": "Done.", "updatedAt": now]) { _, x in x }
         }
     }
 
-    /// Settings › Usage and costs in the demo: a week of sample numbers (one person, one Claude account on Max).
+    /// Settings › AI cost in the demo: a week of sample numbers (three people, a Claude account on Max, a little
+    /// OpenRouter pay per use and a local model).
     private static func usage(_ now: Double) -> Data {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
-        let days = (0 ..< 7).reversed().map { f.string(from: Date(timeIntervalSince1970: now / 1000 - Double($0) * 86_400)) }
-        let costs = [31.0, 44.5, 27.2, 52.8, 38.1, 61.4, 22.9]
-        func share(_ id: String, _ label: String, _ cost: Double, _ calls: Int) -> Obj { ["id": id, "label": label, "cost": cost, "share": cost / 278, "calls": calls] }
+        f.timeZone = TimeZone(identifier: "UTC")
+        let days = (0 ..< 8).reversed().map { f.string(from: Date(timeIntervalSince1970: now / 1000 - Double($0) * 86_400)) }
+        let perUse = [0.2, 0.6, 0.0, 0.9, 0.4, 0.8, 0.3, 0.2]
+        // The work per day at API prices: it moves with what was done (the plan's fee would be flat).
+        let claude = [31.0, 44.5, 27.2, 52.8, 38.1, 61.4, 22.9, 18.1]
+        func share(_ id: String, _ label: String, _ cost: Double) -> Obj { ["id": id, "label": label, "cost": cost, "share": cost / 299.4] }
         return encode([
-            "from": now - 7 * 86_400_000, "to": now, "days": 7, "scope": "mine",
-            "total": ["cost": 278.0, "paid": 46.6, "perUse": 0.0, "subscriptions": 46.6, "calls": 3120, "tokens": 0],
+            "from": now - 7 * 86_400_000, "to": now, "days": 7, "scope": "all",
+            "total": ["cost": 278.0, "paid": 50.0, "perUse": 3.4, "subscriptions": 46.6, "calls": 3120, "tokens": 0],
             "fees": [["id": "a1", "vendor": "claude", "label": "Claude subscription", "plan": "max_20x", "planName": "Max 20x", "source": "api", "monthly": 200.0, "inPeriod": 46.6]],
             "feesEditable": true,
             "plans": ["claude": ["fetched": now, "source": "claude.com/pricing"]],
-            "paid": [Any](), "prices": ["fetched": now - 3 * 3_600_000, "source": "openrouter"],
-            "people": [Any](),
-            "kinds": [share("task", "Task turns", 201, 2200), share("workflow", "Workflow runs", 52, 640), share("subagent", "Subagents", 25, 280)],
-            "categories": [share("coding", "Coding", 190, 2000), share("ops", "Ops, DevOps", 58, 700), share("research", "Research, planning", 30, 420)],
-            "models": [Any](),
-            "daily": days.enumerated().map { ["day": $1, "cost": costs[$0], "paid": 6.66, "byPerson": ["demo": costs[$0]]] },
-            "top": [
-                ["id": "demo:1", "title": "Fix the login redirect", "category": "coding", "cost": 48.2, "calls": 410, "avgContext": 180_000, "cacheHit": 0.93, "why": "Opus, long context"],
-                ["id": "demo:2", "title": "Nightly dependency check", "category": "ops", "cost": 19.7, "calls": 220, "avgContext": 60_000, "cacheHit": 0.88, "why": "Runs every hour"],
+            "providers": [
+                ["kind": "claude", "label": "Claude", "paidAs": "subscription", "cost": 46.6, "perUse": 0.0, "subscriptions": 46.6, "share": 0.932, "calls": 2900, "value": 270.0],
+                ["kind": "openrouter", "label": "OpenRouter", "paidAs": "perUse", "cost": 3.4, "perUse": 3.4, "subscriptions": 0.0, "share": 0.068, "calls": 180, "value": 3.4],
+                ["kind": "ollama", "label": "Ollama", "paidAs": "local", "cost": 0.0, "perUse": 0.0, "subscriptions": 0.0, "share": 0.0, "calls": 40, "value": 0.0],
             ],
-            "stats": ["cacheHit": 0.91, "over400k": 0.12, "over400kCalls": 0.04, "opusShare": 0.72, "avgContext": 140_000,
-                      "contexts": [["label": "<50k", "calls": 900, "cost": 30.0, "perCall": 0.03], ["label": "100–200k", "calls": 1600, "cost": 160.0, "perCall": 0.1],
-                                   ["label": "400–700k", "calls": 120, "cost": 34.0, "perCall": 0.28]],
-                      "parts": ["input": 12.0, "output": 41.0, "cacheRead": 160.0, "cacheWrite": 65.0], "night": 0.14],
-            "unsorted": 0, "classifying": false,
+            "perDay": days.enumerated().map { i, d -> Obj in ["day": d, "cost": claude[i] + perUse[i], "byProvider": ["claude": claude[i], "openrouter": perUse[i]]] },
+            "perPerson": [share("alex", "Alex", 160.0), share("sam", "Sam", 95.4), share("robin", "Robin", 44.0)],
+            "perTask": [share("demo:1", "Fix the login redirect", 120.0), share("demo:2", "Nightly dependency check", 70.0), share("demo:3", "Weekly report for Alex", 50.0),
+                        share("demo:4", "Release notes 0.4", 30.0), share("demo:5", "Translate the onboarding", 20.0), share("demo:6", "Research vector stores", 9.4)],
+            "work": 299.4,
+            "otherAgents": [Any](),
         ])
     }
 

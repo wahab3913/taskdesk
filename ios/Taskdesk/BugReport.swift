@@ -168,8 +168,8 @@ enum BugReport {
 
     /// The line above the sheet's buttons: what Take it to GitHub does.
     static func githubNote(repo: String?, signedIn: Bool) -> String {
-        var s = repo.map { tr("Preferred: an agent opens a public issue in {repo} by its contribution guide and, when it can, a pull request with the fix. You see the text before it posts.", ["repo": $0]) }
-            ?? tr("Preferred: an agent opens a public issue in the Taskdesk repository by its contribution guide and, when it can, a pull request with the fix. You see the text before it posts.")
+        var s = repo.map { tr("Via GitHub, an agent writes a public issue in {repo} with steps to reproduce the problem and changes no code. You see the text before it posts.", ["repo": $0]) }
+            ?? tr("Via GitHub, an agent writes a public issue in the Taskdesk repository with steps to reproduce the problem and changes no code. You see the text before it posts.")
         if !signedIn { s += " " + tr("It asks you to sign in to GitHub first.") }
         return s
     }
@@ -206,6 +206,7 @@ struct BugReportSheet: View {
     @State private var preview: String?
     @State private var showPreview = false
     @State private var busy = false
+    @State private var copied = false
     @State private var error: String?
     /// The phone's own performance numbers and hangs (Perf.swift, MetricKit): sent with "Errors and logs".
     @State private var perf: [String] = []
@@ -287,7 +288,7 @@ struct BugReportSheet: View {
                 }
                 Section {
                     Button { Task { await takeToGithub() } } label: {
-                        Label(tr("Take it to GitHub"), systemImage: "arrow.up.forward.square")
+                        Label(tr("Report it (via GitHub)"), systemImage: "arrow.up.forward.square")
                             .font(.body.weight(.semibold))
                             .frame(maxWidth: .infinity)
                     }
@@ -298,7 +299,7 @@ struct BugReportSheet: View {
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     Button { Task { await send() } } label: {
-                        Text(tr("Send privately")).frame(maxWidth: .infinity)
+                        Text(tr("Report it (via Email)")).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
@@ -310,8 +311,16 @@ struct BugReportSheet: View {
                         .textCase(nil)
                 } footer: {
                     Text(request.shot != nil
-                        ? tr("Send privately goes to the Taskdesk team only. The screenshot only goes along with Send privately.")
-                        : tr("Send privately goes to the Taskdesk team only."))
+                        ? tr("Report it (via Email) goes to support@taskdesk.dev, not public, with the screenshot.")
+                        : tr("Report it (via Email) goes to support@taskdesk.dev, not public."))
+                }
+                // The fallback when neither way goes (sending off, offline, no GitHub sign-in): the report as an issue
+                // text to copy, or GitHub's new-issue page filled in, in the phone's browser.
+                Section {
+                    Button { Task { await copyIssue() } } label: { Label(copied ? tr("Copied") : tr("Copy report"), systemImage: "doc.on.doc") }
+                        .disabled(!canSend || busy)
+                    Button { Task { await openIssue() } } label: { Label(tr("Open a prefilled GitHub issue in my browser"), systemImage: "safari") }
+                        .disabled(!canSend || busy)
                 }
             }
             .navigationTitle(request.offer != nil ? tr("Report this error") : tr("Report a bug"))
@@ -370,7 +379,7 @@ struct BugReportSheet: View {
         return b
     }
 
-    /// Take it to GitHub (the preferred way): a new task's agent opens the issue (and the fix). No screenshot and no
+    /// Take it to GitHub (the preferred way): a new task's agent prepares the issue. No screenshot and no
     /// email go along. The sheet closes and the new task opens.
     private func takeToGithub() async {
         guard let api = store.api else { return }
@@ -414,6 +423,34 @@ struct BugReportSheet: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    /// The report as a GitHub issue (`issue` of the preview: title, body, prefilled url), masked by the server.
+    private func issue() async -> [String: Any]? {
+        guard let api = store.api else { return nil }
+        busy = true
+        error = nil
+        defer { busy = false }
+        do {
+            let data = try await api.send("/api/bug-reports/preview", method: "POST", body: payload(screenshot: nil), timeout: 30)
+            return (try JSONSerialization.jsonObject(with: data) as? [String: Any])?["issue"] as? [String: Any]
+        } catch {
+            self.error = error.localizedDescription
+            return nil
+        }
+    }
+
+    private func copyIssue() async {
+        guard let i = await issue(), let title = i["title"] as? String, let body = i["body"] as? String else { return }
+        UIPasteboard.general.string = "\(title)\n\n\(body)"
+        copied = true
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        copied = false
+    }
+
+    private func openIssue() async {
+        guard let i = await issue(), let s = i["url"] as? String, let url = URL(string: s) else { return }
+        await UIApplication.shared.open(url)
     }
 
     private func send() async {
@@ -467,7 +504,7 @@ struct BugReportPreview: View {
 // MARK: - Settings: Report a bug and the sent reports
 
 /// Settings › Maintenance › Bug reports: the Report a bug or share an idea row, and one row that opens the person's sent
-/// reports (the GitHub row is in Care's Advanced group).
+/// reports.
 struct BugReportsSection: View {
     @EnvironmentObject var store: Store
     @State private var page: BugReportsPage?
@@ -484,6 +521,10 @@ struct BugReportsSection: View {
                 }
             }
             .foregroundStyle(Palette.ink)
+            // Sending is off on this install (TASKDESK_REPORT_URL=off): reports stay on it.
+            if page?.sending == false {
+                LabeledContent(tr("Sending reports"), value: tr("Off on your Taskdesk: reports stay there"))
+            }
             if let reports = page?.reports, !reports.isEmpty {
                 NavigationLink { BugReportsList(reports: reports) } label: {
                     HStack {
@@ -494,7 +535,7 @@ struct BugReportsSection: View {
                 }
             }
         } header: { Text(tr(C.bugReports)) } footer: {
-            Text(tr("A bug or an idea: best taken to GitHub, where an agent opens the issue and, when it can, the fix. Or sent privately to the Taskdesk team. You see what leaves before it does."))
+            Text(tr("A bug or an idea: report it via GitHub, where an agent writes the issue (no code change), or via Email to support@taskdesk.dev. You see what leaves before it does."))
         }
         .task { await load() }
         .sheet(item: $request, onDismiss: { Task { await load() } }) { r in
@@ -555,10 +596,10 @@ struct BugReportsList: View {
     }
 }
 
-// MARK: - Care › Advanced: offers on errors and the GitHub sign-in
+// MARK: - Care › Advanced: offers on errors
 
-/// Settings › Maintenance › Advanced: GitHub (who reports go out as) and "Offer a report when Taskdesk hits an error" (the
-/// person's own setting on the server, `bugOffers`). Rows only: they sit in Care's Advanced section.
+/// Settings › Maintenance › Advanced: "Offer a report when Taskdesk hits an error" (the person's own setting on the
+/// server, `bugOffers`). Rows only: they sit in Care's Advanced section.
 struct BugOfferRows: View {
     @EnvironmentObject var store: Store
     @Binding var error: String?
@@ -568,9 +609,6 @@ struct BugOfferRows: View {
     var body: some View {
         Group {
             if let page {
-                LabeledContent(tr(C.github)) {
-                    Text(page.githubText).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
-                }
                 Toggle(tr(C.offerReport), isOn: Binding(get: { page.offers }, set: { v in Task { await set(v) } }))
                     .tint(Palette.live)
             } else {

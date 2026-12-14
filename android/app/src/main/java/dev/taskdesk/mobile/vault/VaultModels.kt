@@ -119,8 +119,33 @@ data class MacPage(
     val refused: List<Asking> = emptyList(),
     /** Every paired computer with its `platform` (mac, windows, linux; missing: a Mac): the Computer guard is a Mac's alone. */
     val macs: List<Paired> = emptyList(),
+    /** Command history: what ran on the computer, newest first (server/macchannel.ts, the web's MacLogEntry). */
+    val log: List<LogEntry> = emptyList(),
 ) {
-    @Serializable data class Paired(val id: String = "", val platform: String? = null)
+    @Serializable data class LogEntry(
+        val at: Double = 0.0,
+        val taskTitle: String? = null,
+        val command: String = "",
+        val mac: String? = null,
+        val approvedBy: String = "",
+        val exitCode: Int? = null,
+        val ms: Double = 0.0,
+        val error: String? = null,
+    )
+    @Serializable data class Paired(
+        val id: String = "",
+        val platform: String? = null,
+        val name: String? = null,
+        val hostName: String? = null,
+        val online: Boolean? = null,
+        /** Its caps and its own install's update channel (a Mac's service, the desktop app on Windows and Linux). */
+        val info: Info? = null,
+    ) {
+        @Serializable data class Info(val caps: List<String>? = null, val channel: String? = null)
+        val label: String get() = hostName ?: name ?: dev.taskdesk.mobile.tr("A computer")
+        /** Update settings › Your computers: only a connected computer whose Taskdesk knows the call. */
+        val canSwitchChannel: Boolean get() = online == true && info?.caps?.contains("update-channel") == true
+    }
     @Serializable data class Node(val name: String = "")
     @Serializable data class Switch(val on: Boolean = false)
     @Serializable data class Asking(val id: String = "", val name: String = "", val hostName: String? = null) {
