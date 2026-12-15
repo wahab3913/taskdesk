@@ -18,6 +18,8 @@ import shlex
 import sys
 from datetime import datetime, timezone
 
+import utils.transport
+import utils.session
 DEFAULT_BUNDLE = "dev.taskdesk.mobile"
 
 
