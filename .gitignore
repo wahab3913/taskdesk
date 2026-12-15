@@ -13,3 +13,4 @@ dist-desktop
 # Claude Code: only the feature notes are shared
 /.claude/*
 !/.claude/rules/
+config.bat
